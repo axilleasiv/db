@@ -215,11 +215,89 @@ Persistent Version Recovery: Αν κλείσεις και ξανανοίξεις
 | **Ανάγνωση (`GET`)**    | Ελέγχει MemTable + πολλαπλά SSTables (σώζεται από τα Bloom Filters) | **Πολύ προβλέψιμη:** Κατεβαίνει σε 2–4 σελίδες (τα ανώτερα επίπεδα μένουν μόνιμα στο LRU Buffer Pool!) |
 | **Write Amplification** | Προκύπτει ασύγχρονα κατά το Merge Compaction                        | Προκύπτει άμεσα (ακόμα και για 10 bytes αλλαγή, γράφεται ολόκληρη σελίδα 4096 bytes)                   |
 
+---
+
+Ναι, απόλυτα — αλλά **όχι ολόκληρο**. Ακριβώς όπως κάναμε στο Bitcask και στο LSM-Tree, υπάρχει ένας ξεκάθαρος διαχωρισμός ανάμεσα στο **Wasm (CPU & Memory Layout)** και το **TypeScript Host (Disk I/O)**:
+
+Το WebAssembly δεν έχει απευθείας πρόσβαση στο σύστημα αρχείων (`fs.read` / `fs.write` είναι ασύγχρονα στο Node.js). Όμως μια σελίδα 4KB (`Uint8Array(4096)`) είναι **καθαρά δυαδικά δεδομένα στη μνήμη** — εκεί όπου το AssemblyScript λάμπει.
+
+---
+
+### Πώς μοιράζεται ιδανικά ένα B+ Tree σε Wasm + TypeScript
+
+| Κομμάτι                                           | Πού ανήκει                | Γιατί                                                                                                                                           |
+| ------------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Slotted Page Layout (4KB)**                     | **AssemblyScript (Wasm)** | Γράφει/διαβάζει κλειδιά και offsets απευθείας πάνω στα 4096 bytes με `load<u16>` / `store<u16>`, **χωρίς καθόλου `decodeNode` / `encodeNode`!** |
+| **Binary Search μέσα στη σελίδα**                 | **AssemblyScript (Wasm)** | Συγκρίνει bytes απευθείας μέσα στο 4KB buffer σε $O(\log K)$ χωρίς να φτιάχνει JS `string[]` objects (μηδενικό Garbage Collection).             |
+| **Page Split (μοίρασμα 4KB $\rightarrow$ 2×4KB)** | **AssemblyScript (Wasm)** | Καθαρό `memory.copy` bytes από την αριστερή σελίδα στη δεξιά.                                                                                   |
+| **Buffer Pool (LRU) & File I/O**                  | **TypeScript (Host)**     | Διαχειρίζεται το `FileHandle`, τα `async` reads/writes στον δίσκο και τα `pinCount` / `dirty` flags.                                            |
+
+---
+
+### Γιατί στην τρέχουσα υλοποίηση το `decodeNode` είναι «ακριβό» (και πώς το λύνει το Wasm)
+
+Στον κώδικα TypeScript που γράψαμε πριν, κάθε φορά που η `get()` περνάει από έναν κόμβο (π.χ. Root $\rightarrow$ Internal $\rightarrow$ Leaf):
+
+1. Κάνει `decodeNode(buf)` και μετατρέπει **όλα** τα κλειδιά της σελίδας σε JS strings (`TextDecoder`).
+2. Ψάχνει το κλειδί και πετάει τα υπόλοιπα αντικείμενα στον Garbage Collector.
+
+Σε πραγματικές βάσεις (PostgreSQL, SQLite, DuckDB) — και αν το γράψουμε σε **AssemblyScript** — χρησιμοποιείται η δομή **Slotted Page** μέσα στα 4096 bytes:
+
+```text
++-------------------------------------------------------------------+
+| Header (12B) | Offsets Array [u16, u16, ...] -->                  |
+|              |                                                    |
+|              |                  <-- [Key/Val Cells] (από το τέλος)|
++-------------------------------------------------------------------+
+0                                                                4095
+
+```
+
+- Στην αρχή της σελίδας υπάρχει ένας πίνακας από 16-bit offsets (`u16`) ταξινομημένος αλφαβητικά.
+- Τα πραγματικά bytes των κλειδιών γράφονται από το τέλος της σελίδας (`4096`) προς τα πίσω.
+- **Το κέρδος:** Όταν ψάχνεις ένα κλειδί, το Wasm κάνει **Binary Search πάνω στα `u16` offsets** συγκρίνοντας ωμά bytes (`memory.compare`) απευθείας μέσα στη σελίδα 4KB — **χωρίς να κάνει deserialize τίποτα!**
+
+---
+
+### Παγίδα που μάθαμε από το Benchmark μας!
+
+Θυμήσου τι είδαμε στο Bloom Filter (`0.02x` πιο αργό όταν αντιγράφαμε 10KB σε κάθε κλήση):
+
+- **Λάθος τρόπος:** Να κρατάς τα `Uint8Array(4096)` στη JS και να τα περνάς ως όρισμα στο Wasm σε κάθε `searchPage(pageBuf, key)` — η αντιγραφή των 4KB θα ακυρώσει όλο το κέρδος.
+- **Σωστός τρόπος (Zero-Copy Buffer Pool):** Ολόκληρο το Buffer Pool (π.χ. `64 frames × 4096 bytes = 256 KB`) δεσμεύεται **μία φορά μέσα στη linear memory του Wasm**! Το Node.js κάνει `fh.read()` κατευθείαν μέσα στο `new Uint8Array(memory.buffer, framePtr, 4096)` και το Wasm ψάχνει τη σελίδα δίνοντας απλώς το `frameIndex` (`0..63`) με **μηδέν bytes αντιγραφής**.
+
+Χτίζουμε την πραγματική αρχιτεκτονική που χρησιμοποιούν βάσεις όπως η SQLite, η PostgreSQL και η DuckDB-Wasm: **Zero-Copy Slotted Pages (4KB)** στη μνήμη του WebAssembly και **LRU Buffer Pool + Disk I/O** στην TypeScript.
+
+---
+
+### Πώς δουλεύει η Slotted Page (4096 bytes) στο Wasm
+
+Κάθε σελίδα 4KB ζει μόνιμα μέσα σε ένα `frame` στη linear memory του Wasm. Δεν κάνουμε **ποτέ** `JSON` ή `decodeNode` σε JS arrays:
+
+1. **Header (12 bytes):**
+
+- `[0]`: `u8 isLeaf` (`1` = Leaf, `0` = Internal)
+- `[2..3]`: `u16 numKeys` (πλήθος κλειδιών στη σελίδα)
+- `[4..5]`: `u16 freeEnd` (δείκτης απ' όπου ξεκινούν τα cells στο τέλος της σελίδας, ξεκινά από το `4096` και κατεβαίνει προς τα κάτω)
+- `[8..11]`: `i32 rightOrNext` (`nextLeafPageId` αν είναι Leaf, ή το δεξιότερο `childPageId` αν είναι Internal!)
+
+2. **Slot Directory (`[12 .. 12 + numKeys * 2]`):** Ταξινομημένος πίνακας από `u16` offsets. Μεγαλώνει προς τα δεξιά.
+3. **Cells (`[freeEnd .. 4096]`):** Γράφονται από το τέλος της σελίδας προς τα αριστερά:
+
+- **Leaf Cell:** `[kLen: u16][vLen: u16][key bytes][val bytes]`
+- **Internal Cell:** `[leftChildPageId: i32][kLen: u16][key bytes]` (κάθε κλειδί δείχνει στο παιδί με κλειδιά `< key`, ενώ το `rightOrNext` στο header δείχνει στο παιδί με κλειδιά `>= lastKey`).
+
+Όταν ψάχνεις ένα κλειδί, το Wasm εκτελεί **Binary Search** πάνω στα `u16` slots συγκρίνοντας απευθείας bytes με `memory.compare` — **μηδέν allocations, μηδέν serialization**.
+
+---
+
 =============================================
 
 Interactive CLI (REPL): Ένα μικρό terminal interface (SET, GET, BEGIN, COMMIT, VSEARCH) για να δοκιμάζεις τη βάση ζωντανά από τη γραμμή εντολών.
 
 Ενοποίηση (Unified Engine / _CLI_ ή Web UI): Ενώνεις τα modules σε ένα ενιαίο API (ή ένα μικρό διαδραστικό UI στον browser) για να βλέπεις οπτικά τον δακτύλιο του Consistent Hashing, τα SSTables και τις αναζητήσεις διανυσμάτων.
+
+- Mini SQL / Volcano Query Engine (Scan, Filter, HashJoin)
 
 ---
 

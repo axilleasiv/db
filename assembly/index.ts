@@ -14,9 +14,28 @@ export {
   dequantizeInt8,
   batchCosineSimilarityInt8,
 } from "./vector/quantization";
+
 export {
   cosineSimilarity,
   batchCosineSimilarity,
   initSimdBuffers,
   simdSearchZeroCopy,
 } from "./vector/cosine";
+
+export {
+  SLOTTED_PAGE_SIZE,
+  bptInitPool,
+  bptFormatPage,
+  bptIsLeaf,
+  bptGetNumKeys,
+  bptGetRightOrNext,
+  bptSetRightOrNext,
+  bptLeafSearch,
+  bptInternalLookupChild,
+  bptLeafInsert,
+  bptInternalInsert,
+  bptSplitLeaf,
+  bptSplitInternal,
+  bptLeafReadKeyAt,
+  bptLeafReadValAt,
+} from "./storage/slotted";
