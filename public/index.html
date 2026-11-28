@@ -164,6 +164,9 @@
       <button class="tab" onclick="switchTab('raft')">
         4. Raft Consensus (Live)
       </button>
+      <button class="tab" onclick="switchTab('bptree')">
+        5. B+ Tree & Buffer Pool
+      </button>
     </div>
 
     <!-- TAB 1: CONSISTENT HASHING -->
@@ -347,6 +350,76 @@
       </div>
     </div>
 
+    <!-- TAB 5: B+ TREE & BUFFER POOL -->
+    <div id="tab-bptree" class="panel" style="grid-template-columns: 360px 1fr">
+      <div class="card">
+        <h2>LRU Buffer Pool (5 Frames × 4KB)</h2>
+        <div class="row">
+          <input
+            id="bpKey"
+            placeholder="Κλειδί (π.χ. k:025)"
+            value="k:025"
+            style="flex: 1"
+          />
+          <input id="bpVal" placeholder="Τιμή" value="hello" style="flex: 1" />
+        </div>
+        <div class="row">
+          <button onclick="bpSet()">SET (Insert/Split)</button>
+          <button class="secondary" onclick="bpGet()">GET (Lookup)</button>
+          <button class="secondary" onclick="bpBulk()">
+            +5 Τυχαία Κλειδιά
+          </button>
+          <button class="secondary" onclick="bpFlush()">Flush Dirty</button>
+        </div>
+        <div
+          id="bpLookupMsg"
+          style="
+            font-size: 0.85rem;
+            color: var(--accent);
+            min-height: 20px;
+            margin-bottom: 10px;
+          "
+        ></div>
+
+        <div
+          id="bpStats"
+          style="
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+            margin-bottom: 14px;
+          "
+        ></div>
+
+        <h3 style="font-size: 0.9rem; margin: 10px 0 6px; color: var(--muted)">
+          Σελίδες στη RAM (Αριστερά = LRU Evict Next → Δεξιά = MRU)
+        </h3>
+        <div
+          id="bpFrames"
+          style="display: flex; gap: 8px; flex-wrap: wrap"
+        ></div>
+      </div>
+
+      <div class="card" style="overflow-x: auto">
+        <h2>
+          Ιεραρχία Σελίδων B+ Tree (maxKeys = 4)
+          <span
+            id="bpHeight"
+            style="font-size: 0.85rem; color: var(--muted)"
+          ></span>
+        </h2>
+        <p style="font-size: 0.82rem; color: var(--muted); margin-top: 0">
+          Πράσινο περίγραμμα = Η σελίδα βρίσκεται <b>στη RAM (Buffer Pool)</b>.
+          Γκρι περίγραμμα = Βρίσκεται μόνο <b>στον Δίσκο</b>. Τα φύλλα
+          συνδέονται οριζόντια (<code>nextLeaf →</code>).
+        </p>
+        <div
+          id="bpTreeLevels"
+          style="display: flex; flex-direction: column; gap: 18px"
+        ></div>
+      </div>
+    </div>
+
     <script>
       const COLORS = [
         "#38bdf8",
@@ -362,7 +435,7 @@
       let raftTimer = null;
 
       function switchTab(name) {
-        const tabs = ["cluster", "lsm", "vector", "raft"];
+        const tabs = ["cluster", "lsm", "vector", "raft", "bptree"];
         document
           .querySelectorAll(".tab")
           .forEach((t, i) => t.classList.toggle("active", tabs[i] === name));
@@ -381,8 +454,9 @@
         if (name === "vector") runVectorSearch();
         if (name === "raft") {
           loadRaft();
-          raftTimer = setInterval(loadRaft, 400); // Live ενημέρωση κάθε 400ms
+          raftTimer = setInterval(loadRaft, 400);
         }
+        if (name === "bptree") loadBpTree();
       }
 
       // ---------------- RAFT CONSENSUS ----------------
@@ -468,6 +542,140 @@
           body: JSON.stringify({ nodeId }),
         });
         loadRaft();
+      }
+
+      // ---------------- B+ TREE & BUFFER POOL ----------------
+      async function loadBpTree() {
+        const data = await (await fetch("/api/bptree/state")).json();
+        const s = data.stats;
+        const totalReq = s.hits + s.misses;
+        const hitRate =
+          totalReq > 0 ? ((s.hits / totalReq) * 100).toFixed(1) : "0.0";
+
+        document.getElementById("bpHeight").textContent =
+          `— Ύψος: ${data.height} επίπεδα`;
+
+        const statBox = (label, val, color = "var(--text)") =>
+          `<div style="background:#0f172a; padding:8px 10px; border-radius:8px; border:1px solid var(--border);">
+                <div style="font-size:0.75rem; color:var(--muted);">${label}</div>
+                <div style="font-size:1.1rem; font-weight:700; color:${color};">${val}</div>
+              </div>`;
+
+        document.getElementById("bpStats").innerHTML =
+          statBox(
+            "Cache Hit Rate",
+            `${hitRate}% (${s.hits}/${totalReq})`,
+            "#34d399",
+          ) +
+          statBox("LRU Evictions", s.evictions, "#fbbf24") +
+          statBox("Disk Reads (4KB)", s.diskReads, "#38bdf8") +
+          statBox("Disk Writes (4KB)", s.diskWrites, "#f472b6");
+
+        document.getElementById("bpFrames").innerHTML = data.frames
+          .map((f, idx) => {
+            const bg = f.dirty ? "#78350f" : "#064e3b";
+            const border = idx === 0 ? "#fbbf24" : "#34d399";
+            return `<div style="background:${bg}; border:2px solid ${border}; border-radius:8px; padding:6px 10px; font-size:0.8rem;">
+                <b>Page #${f.pageId}</b> ${f.dirty ? "✏️ Dirty" : "✔ Clean"}
+                ${idx === 0 ? `<div style="font-size:0.7rem; color:#fbbf24;">LRU (πρώτο για evict)</div>` : ""}
+              </div>`;
+          })
+          .join("");
+
+        document.getElementById("bpTreeLevels").innerHTML = data.levels
+          .map((level, lvlIdx) => {
+            const title =
+              lvlIdx === 0
+                ? "Root"
+                : lvlIdx === data.levels.length - 1
+                  ? "Leaf Pages (Data)"
+                  : `Internal Level ${lvlIdx}`;
+            const nodesHtml = level
+              .map((n) => {
+                const border = n.inRam ? "#34d399" : "#475569";
+                const items = n.isLeaf
+                  ? n.keys
+                      .map(
+                        (k, i) =>
+                          `<span class="pill" style="background:#1e293b; border:1px solid #38bdf8; color:#f8fafc;">${k} = ${n.values[i]}</span>`,
+                      )
+                      .join("")
+                  : n.keys
+                      .map(
+                        (k) =>
+                          `<span class="pill" style="background:#38bdf8; color:#0f172a;">${k}</span>`,
+                      )
+                      .join("") +
+                    `<div style="font-size:0.75rem; color:var(--muted); margin-top:4px;">children → [${n.children.join(", ")}]</div>`;
+
+                const nextArrow =
+                  n.isLeaf && n.nextLeafPageId !== -1
+                    ? `<div style="font-size:0.75rem; color:#a78bfa; margin-top:4px;">nextLeaf → Page #${n.nextLeafPageId}</div>`
+                    : "";
+
+                return `<div style="background:#0f172a; border:2px solid ${border}; border-radius:10px; padding:10px; min-width:170px;">
+                  <div style="display:flex; justify-content:space-between; font-size:0.78rem; margin-bottom:6px;">
+                    <b>Page #${n.pageId} (${n.isLeaf ? "Leaf" : "Internal"})</b>
+                    <span style="color:${n.inRam ? "#34d399" : "#94a3b8"};">${n.inRam ? "🟢 RAM" : "⚪ Disk"}</span>
+                  </div>
+                  <div>${items || '<span style="color:var(--muted); font-size:0.8rem;">(άδειο)</span>'}</div>
+                  ${nextArrow}
+                </div>`;
+              })
+              .join("");
+
+            return `<div>
+                <div style="font-size:0.8rem; font-weight:700; color:var(--muted); margin-bottom:6px; text-transform:uppercase;">${title}</div>
+                <div style="display:flex; gap:12px; flex-wrap:wrap;">${nodesHtml}</div>
+              </div>`;
+          })
+          .join("");
+      }
+
+      async function bpSet() {
+        const key = document.getElementById("bpKey").value;
+        const value = document.getElementById("bpVal").value;
+        if (!key) return;
+        await fetch("/api/bptree/set", {
+          method: "POST",
+          body: JSON.stringify({ key, value }),
+        });
+        document.getElementById("bpLookupMsg").textContent =
+          `✔ Αποθηκεύτηκε: ${key} = ${value}`;
+        loadBpTree();
+      }
+
+      async function bpGet() {
+        const key = document.getElementById("bpKey").value;
+        if (!key) return;
+        const res = await (
+          await fetch("/api/bptree/get?key=" + encodeURIComponent(key))
+        ).json();
+        document.getElementById("bpLookupMsg").textContent =
+          res.value !== null
+            ? `🔍 Βρέθηκε: ${key} = ${res.value}`
+            : `⚠️ Το κλειδί "${key}" δεν βρέθηκε`;
+        loadBpTree();
+      }
+
+      async function bpBulk() {
+        for (let i = 0; i < 5; i++) {
+          const num = Math.floor(Math.random() * 900) + 100;
+          await fetch("/api/bptree/set", {
+            method: "POST",
+            body: JSON.stringify({ key: `k:${num}`, value: `v-${num}` }),
+          });
+        }
+        document.getElementById("bpLookupMsg").textContent =
+          "✔ Προστέθηκαν 5 νέα τυχαία κλειδιά!";
+        loadBpTree();
+      }
+
+      async function bpFlush() {
+        await fetch("/api/bptree/flush", { method: "POST" });
+        document.getElementById("bpLookupMsg").textContent =
+          "💾 Όλες οι Dirty σελίδες γράφτηκαν στον δίσκο (Clean)!";
+        loadBpTree();
       }
 
       // ---------------- CLUSTER ----------------

@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { LSMTreeDB } from "./lsm.ts";
 import { ShardedCluster } from "./cluster.ts";
 import { VectorDB } from "./vector.ts";
+import { BPlusTree } from "./bptree.ts";
 import { RaftNetwork, RaftNode } from "./raft.ts";
 import { fnv1a32 } from "../build/release.js";
 
@@ -37,6 +38,10 @@ const encoder = new TextEncoder();
 const LSM_DIR = "ui-data/lsm";
 const CLUSTER_DIR = "ui-data/cluster";
 const VECTOR_DIR = "ui-data/vector";
+const BPTREE_FILE = "ui-data/bptree/index.bpt";
+// Επιλέγουμε επίτηδες μικρό maxKeys = 4 και bufferPoolFrames = 5,
+// ώστε με λίγα κλικ στο UI να βλέπεις αμέσως Page Splits (ύψος 2–3 επίπεδα) και LRU Evictions!
+const bptree = new BPlusTree(BPTREE_FILE, 4, 5); // maxKeys=4, 5 σελίδες RAM (20KB)
 
 const lsm = new LSMTreeDB(LSM_DIR, 5); // Μικρό threshold (5) για να βλέπεις γρήγορα τα SSTables!
 const cluster = new ShardedCluster(CLUSTER_DIR, 20, 3, 2, 2);
@@ -61,6 +66,14 @@ const raftOffline = new Set<string>();
 async function initEngines() {
   await lsm.init();
   raftNodes.forEach((node) => node.start());
+
+  await bptree.init();
+  const existingBp = await bptree.rangeScan("", "\uffff");
+  if (existingBp.length === 0) {
+    for (const k of [10, 20, 30, 40, 50, 60, 70]) {
+      await bptree.set(`k:${String(k).padStart(3, "0")}`, `val-${k}`);
+    }
+  }
 
   for (const id of activeNodes) {
     await cluster.addNode(id);
@@ -294,6 +307,38 @@ const server = http.createServer(async (req, res) => {
         raftNetwork.disconnect(nodeId);
       }
       return sendJson(res, { ok: true, offline: Array.from(raftOffline) });
+    }
+
+    // ================================================================
+    // API: B+ Tree & LRU Buffer Pool Visualizer
+    // ================================================================
+    if (req.method === "GET" && path === "/api/bptree/state") {
+      const levels = await bptree.dumpLevels();
+      const stats = bptree.pool.getStats();
+      const frames = bptree.pool.inspectFrames();
+      return sendJson(res, {
+        height: levels.length,
+        stats,
+        frames,
+        levels,
+      });
+    }
+
+    if (req.method === "POST" && path === "/api/bptree/set") {
+      const { key, value } = await readJson(req);
+      await bptree.set(key, value);
+      return sendJson(res, { ok: true });
+    }
+
+    if (req.method === "GET" && path === "/api/bptree/get") {
+      const key = url.searchParams.get("key") ?? "";
+      const value = await bptree.get(key);
+      return sendJson(res, { key, value });
+    }
+
+    if (req.method === "POST" && path === "/api/bptree/flush") {
+      await bptree.pool.flushAll();
+      return sendJson(res, { ok: true });
     }
 
     sendJson(res, { error: "Not Found" }, 404);
