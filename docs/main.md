@@ -185,3 +185,40 @@ Persistent Version Recovery: Αν κλείσεις και ξανανοίξεις
 ---
 
 Το IVF (Inverted File Index) είναι ο πιο διαδεδομένος τρόπος για ANN (Approximate Nearest Neighbor) αναζήτηση σε εκατομμύρια διανύσματα (χρησιμοποιείται σε FAISS, Milvus, pgvector).Αντί να συγκρίνουμε το query με όλα τα $N$ διανύσματα της βάσης ($O(N)$):Training (k-means): Χωρίζουμε τον χώρο σε $K$ ομάδες (clusters) και βρίσκουμε το κέντρο (centroid) καθεμιάς.Indexing (Inverted Lists): Κάθε νέο διάνυσμα μπαίνει στον «κουβά» (bucket) του πλησιέστερου centroid.Search (nprobe): Στην αναζήτηση, συγκρίνουμε πρώτα το query μόνο με τα $K$ centroids, επιλέγουμε τους nprobe πιο κοντινούς κουβάδες και σαρώνουμε μόνο τα διανύσματα που βρίσκονται μέσα σε αυτούς — αξιοποιώντας τη batchCosineSimilarity που έχουμε ήδη στο Wasm!
+
+---
+
+Το HNSW (Hierarchical Navigable Small World) συνδυάζει δύο ιδέες: ένα Skip List (πολλαπλά επίπεδα) και ένα Proximity Graph (γείτονες βάσει απόστασης).Πάνω επίπεδα (αραιά): Έχουν λίγους κόμβους με «μεγάλα άλματα» (σαν αυτοκινητόδρομοι) για να πλησιάζεις γρήγορα την περιοχή του query.Επίπεδο 0 (πυκνό): Περιέχει όλους τους κόμβους με τοπικές συνδέσεις (σαν στενάκια) για να βρεις τους ακριβείς γείτονες.Βασικές παράμετροι: M (μέγιστοι γείτονες ανά κόμβο), efConstruction (πλάτος αναζήτησης κατά την εισαγωγή) και efSearch (πλάτος αναζήτησης κατά το query — όσο μεγαλύτερο, τόσο υψηλότερο το recall).1. Υλοποίηση HNSW (host/hnsw.ts)Χρησιμοποιούμε την cosineSimilarity από το Wasm core και δουλεύουμε με Cosine Distance ($d = 1 - \text{cosineSimilarity}$), ώστε μικρότερη απόσταση = πιο όμοιο διάνυσμα.
+
+=============================================
+
+Αν κάποια στιγμή θέλεις να το απογειώσεις για portfolio ή benchmarking, υπάρχουν 3 προαιρετικές προσθήκες που δένουν ωραία πάνω σε όσα έχτισες:
+
+Interactive CLI (REPL): Ένα μικρό terminal interface (SET, GET, BEGIN, COMMIT, VSEARCH) για να δοκιμάζεις τη βάση ζωντανά από τη γραμμή εντολών.
+
+Ενοποίηση (Unified Engine / CLI ή Web UI): Ενώνεις τα modules σε ένα ενιαίο API (ή ένα μικρό διαδραστικό UI στον browser) για να βλέπεις οπτικά τον δακτύλιο του Consistent Hashing, τα SSTables και τις αναζητήσεις διανυσμάτων.
+
+---
+
+- Hybrid Search (BM25 + VectorDB + Reciprocal Rank Fusion)
+- B+ Tree & Buffer Pool (LRU Cache)
+
+Έχεις καλύψει άριστα τον κόσμο των **Log-Structured** βάσεων (Bitcask, LSM), των **Distributed** συστημάτων και των **Vector** βάσεων. Για να κλείσεις τα μεγαλύτερα «κενά» που συναντάς σε πραγματικές βάσεις (όπως PostgreSQL, SQLite, Elasticsearch, CockroachDB), αυτές είναι οι πιο ουσιαστικές εκπαιδευτικές προσθήκες:
+
+### 1. Storage Engine: Ο «άλλος» κόσμος (Page-Based)
+
+- **B+ Tree & Buffer Pool (LRU Cache):** Μέχρι τώρα δούλεψες μόνο με append-only αρχεία. Οι κλασικές σχεσιακές βάσεις (PostgreSQL, MySQL/InnoDB, SQLite) γράφουν σε σταθερές **σελίδες 4KB** και κρατούν τα δεδομένα σε **B+ Trees** με ένα **Buffer Pool** στη RAM (που διώχνει σελίδες με LRU/Clock). Ένα μίνι B+ Tree θα σου δείξει γιατί οι LSM-Trees κερδίζουν στις εγγραφές και τα B+ Trees στις αναγνώσεις.
+
+### 2. Query Engine & Hybrid Search
+
+- **Hybrid Search (BM25 + Vector + RRF):** Πρόσθεσε ένα απλό **Inverted Index** για λέξεις-κλειδιά (με βαθμολογία **BM25**) και συνδύασέ το με το `VectorDB` μέσω **Reciprocal Rank Fusion (RRF)**. Αυτός ακριβώς είναι ο τρόπος που δουλεύουν τα σύγχρονα συστήματα RAG.
+- **Mini Query Engine (Volcano Iterator Model):** Ένας μικρός εκτελεστής ερωτημάτων (`Scan` $\rightarrow$ `Filter` $\rightarrow$ `Project` $\rightarrow$ `HashJoin`) με lazy generators, για να καταλάβεις πώς οι SQL βάσεις επεξεργάζονται εκατομμύρια γραμμές χωρίς να γεμίζουν τη RAM.
+
+### 3. Κατανεμημένα Συστήματα (Επόμενο Επίπεδο)
+
+- **Two-Phase Commit (2PC):** Στο Επίπεδο 3 είχες συναλλαγές σε 1 κόμβο και στο Επίπεδο 4 είχες Sharding. Το **2PC** (Prepare $\rightarrow$ Commit) σου δείχνει πώς γίνεται μια ατομική συναλλαγή που αγγίζει **2 διαφορετικά shards** ταυτόχρονα.
+- **Vector Clocks:** Αντικατάσταση του απλού `logicalClock` (Last-Write-Wins) στο Dynamo cluster με **Vector Clocks**, ώστε το σύστημα να ξεχωρίζει πότε δύο εγγραφές έγιναν _ταυτόχρονα_ (conflict) αντί να σβήνει σιωπηλά τη μία.
+
+### 4. Wasm Hardware Acceleration
+
+- **Wasm SIMD (`v128`):** Αναβάθμιση του `batchCosineSimilarity` και του `Int8` quantization με 128-bit SIMD εντολές της AssemblyScript (`v128.mul`, `f32x4`), ώστε να επεξεργάζεται **4 floats σε 1 κύκλο CPU**.

@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="el">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Unified DB Engine — Wasm + TypeScript</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --card: #1e293b;
+        --border: #334155;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+      }
+      * {
+        box-sizing: border-box;
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        padding: 20px;
+      }
+      h1 {
+        margin: 0 0 16px;
+        font-size: 1.4rem;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .tabs {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 20px;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 12px;
+      }
+      .tab {
+        background: var(--card);
+        color: var(--muted);
+        border: 1px solid var(--border);
+        padding: 8px 16px;
+        border-radius: 8px;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      .tab.active {
+        background: var(--accent);
+        color: #0f172a;
+        border-color: var(--accent);
+      }
+      .panel {
+        display: none;
+        gap: 20px;
+        grid-template-columns: 1fr 1fr;
+      }
+      .panel.active {
+        display: grid;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 18px;
+      }
+      .card h2 {
+        margin: 0 0 14px;
+        font-size: 1.05rem;
+        color: var(--accent);
+      }
+      input,
+      button {
+        padding: 8px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: #0f172a;
+        color: var(--text);
+      }
+      button {
+        background: var(--accent);
+        color: #0f172a;
+        font-weight: 600;
+        cursor: pointer;
+        border: none;
+      }
+      button.danger {
+        background: #ef4444;
+        color: white;
+      }
+      button.secondary {
+        background: #334155;
+        color: white;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 10px;
+        flex-wrap: wrap;
+      }
+      .pill {
+        display: inline-block;
+        padding: 3px 8px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        margin: 2px;
+      }
+      .bar-wrap {
+        background: #0f172a;
+        border-radius: 6px;
+        height: 10px;
+        overflow: hidden;
+        margin-top: 4px;
+      }
+      .bar {
+        background: var(--accent);
+        height: 100%;
+        transition: width 0.2s;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.9rem;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      svg {
+        width: 100%;
+        max-width: 340px;
+        display: block;
+        margin: 0 auto;
+      }
+      .slider-row {
+        display: grid;
+        grid-template-columns: 95px 1fr 40px;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>⚡ Unified Educational Database Engine (Wasm + TS)</h1>
+
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('cluster')">
+        1. Consistent Hashing Ring
+      </button>
+      <button class="tab" onclick="switchTab('lsm')">
+        2. LSM-Tree & SSTables
+      </button>
+      <button class="tab" onclick="switchTab('vector')">
+        3. Vector Search (Wasm)
+      </button>
+    </div>
+
+    <!-- TAB 1: CONSISTENT HASHING -->
+    <div id="tab-cluster" class="panel active">
+      <div class="card">
+        <h2>Δακτύλιος Consistent Hashing (N=3, W=2, R=2)</h2>
+        <svg id="ringSvg" viewBox="0 0 320 320"></svg>
+        <div
+          id="lookupInfo"
+          style="margin-top: 12px; font-size: 0.9rem; color: var(--muted)"
+        ></div>
+      </div>
+      <div class="card">
+        <h2>Διαχείριση Cluster & Quorum</h2>
+        <div class="row">
+          <input id="cKey" placeholder="Κλειδί (π.χ. user:1)" value="user:1" />
+          <input id="cVal" placeholder="Τιμή" value="hello" />
+          <button onclick="clusterSet()">Quorum SET</button>
+          <button class="secondary" onclick="clusterLookup()">
+            Εντοπισμός στον Κύκλο
+          </button>
+        </div>
+        <div class="row">
+          <button onclick="clusterAddNode()">
+            + Προσθήκη Κόμβου & Rebalance
+          </button>
+        </div>
+        <h3 style="font-size: 0.95rem; margin: 14px 0 8px">
+          Κόμβοι & Κατανομή (κλικ για Crash / Revive)
+        </h3>
+        <div id="nodeList"></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: LSM-TREE -->
+    <div id="tab-lsm" class="panel">
+      <div class="card">
+        <h2>Εγγραφές LSM-Tree</h2>
+        <div class="row">
+          <input id="lKey" placeholder="Κλειδί" />
+          <input id="lVal" placeholder="Τιμή" />
+          <button onclick="lsmSet()">SET</button>
+          <button class="danger" onclick="lsmDel()">DELETE</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Key</th>
+              <th>Value</th>
+            </tr>
+          </thead>
+          <tbody id="lsmEntries"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Αρχεία στον Δίσκο (WAL & SSTables)</h2>
+        <p style="font-size: 0.85rem; color: var(--muted)">
+          Κάθε 5 εγγραφές γίνεται αυτόματο Flush από τη MemTable σε νέο SSTable.
+        </p>
+        <div id="lsmFiles"></div>
+      </div>
+    </div>
+
+    <!-- TAB 3: VECTOR SEARCH -->
+    <div id="tab-vector" class="panel">
+      <div class="card">
+        <h2>Query Embedding (4D Sliders)</h2>
+        <div class="slider-row">
+          <span>🌿 Φύση</span
+          ><input
+            type="range"
+            id="v0"
+            min="0"
+            max="1"
+            step="0.05"
+            value="0.1"
+            oninput="runVectorSearch()"
+          /><span id="v0v">0.1</span>
+        </div>
+        <div class="slider-row">
+          <span>💻 Τεχνολογία</span
+          ><input
+            type="range"
+            id="v1"
+            min="0"
+            max="1"
+            step="0.05"
+            value="0.9"
+            oninput="runVectorSearch()"
+          /><span id="v1v">0.9</span>
+        </div>
+        <div class="slider-row">
+          <span>🍲 Φαγητό</span
+          ><input
+            type="range"
+            id="v2"
+            min="0"
+            max="1"
+            step="0.05"
+            value="0.1"
+            oninput="runVectorSearch()"
+          /><span id="v2v">0.1</span>
+        </div>
+        <div class="slider-row">
+          <span>🐾 Ζώα</span
+          ><input
+            type="range"
+            id="v3"
+            min="0"
+            max="1"
+            step="0.05"
+            value="0.0"
+            oninput="runVectorSearch()"
+          /><span id="v3v">0.0</span>
+        </div>
+        <hr style="border-color: var(--border); margin: 16px 0" />
+        <h2>Προσθήκη Νέου Document</h2>
+        <div class="row">
+          <input id="docId" placeholder="ID (π.χ. doc:new)" />
+          <input id="docTitle" placeholder="Τίτλος" />
+          <button onclick="vectorUpsert()">
+            Upsert με τα τρέχοντα Sliders
+          </button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>
+          Top-K Αποτελέσματα
+          <span
+            id="vTime"
+            style="font-size: 0.8rem; color: var(--muted)"
+          ></span>
+        </h2>
+        <div id="vectorResults"></div>
+      </div>
+    </div>
+
+    <script>
+      const COLORS = [
+        "#38bdf8",
+        "#a78bfa",
+        "#34d399",
+        "#fbbf24",
+        "#f472b6",
+        "#fb923c",
+      ];
+      const nodeColor = (id) =>
+        COLORS[(parseInt(id.split("-")[1] || "1", 10) - 1) % COLORS.length];
+      let lastLookup = null;
+
+      function switchTab(name) {
+        document
+          .querySelectorAll(".tab")
+          .forEach((t, i) =>
+            t.classList.toggle(
+              "active",
+              ["cluster", "lsm", "vector"][i] === name,
+            ),
+          );
+        document
+          .querySelectorAll(".panel")
+          .forEach((p) => p.classList.remove("active"));
+        document.getElementById("tab-" + name).classList.add("active");
+        if (name === "cluster") loadCluster();
+        if (name === "lsm") loadLsm();
+        if (name === "vector") runVectorSearch();
+      }
+
+      // ---------------- CLUSTER ----------------
+      async function loadCluster() {
+        const state = await (await fetch("/api/cluster/state")).json();
+        const svg = document.getElementById("ringSvg");
+        const cx = 160,
+          cy = 160,
+          r = 120;
+        let html = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#334155" stroke-width="3" />`;
+
+        for (const p of state.ringPoints) {
+          const rad = p.angle * Math.PI * 2 - Math.PI / 2;
+          const x = cx + r * Math.cos(rad);
+          const y = cy + r * Math.sin(rad);
+          const dead = state.deadNodes.includes(p.nodeId);
+          html += `<circle cx="${x}" cy="${y}" r="5" fill="${dead ? "#ef4444" : nodeColor(p.nodeId)}" opacity="${dead ? 0.35 : 0.9}"><title>${p.nodeId}</title></circle>`;
+        }
+
+        if (lastLookup) {
+          const rad = lastLookup.angle * Math.PI * 2 - Math.PI / 2;
+          const x = cx + r * Math.cos(rad);
+          const y = cy + r * Math.sin(rad);
+          html += `<circle cx="${x}" cy="${y}" r="8" fill="#ffffff" stroke="#ef4444" stroke-width="3" />`;
+        }
+        svg.innerHTML = html;
+
+        document.getElementById("nodeList").innerHTML = state.nodes
+          .map((id) => {
+            const dead = state.deadNodes.includes(id);
+            const count = state.distribution[id] ?? 0;
+            return `<div class="row" style="align-items:center; justify-content:space-between; background:#0f172a; padding:8px 12px; border-radius:8px;">
+          <span><span class="pill" style="background:${nodeColor(id)}; color:#0f172a;">${id}</span> ${dead ? "🔴 OFFLINE" : "🟢 ONLINE"} — <b>${count}</b> κλειδιά</span>
+          <button class="${dead ? "" : "danger"}" onclick="toggleNode('${id}')">${dead ? "Revive" : "Kill"}</button>
+        </div>`;
+          })
+          .join("");
+      }
+
+      async function clusterLookup() {
+        const key = document.getElementById("cKey").value;
+        lastLookup = await (
+          await fetch("/api/cluster/lookup?key=" + encodeURIComponent(key))
+        ).json();
+        document.getElementById("lookupInfo").innerHTML =
+          `Κλειδί <b>"${lastLookup.key}"</b> → Replicas (N=3): <b>${lastLookup.replicas.join(", ")}</b> | Τιμή: <b>${lastLookup.error ?? lastLookup.value ?? "null"}</b>`;
+        loadCluster();
+      }
+
+      async function clusterSet() {
+        const key = document.getElementById("cKey").value;
+        const value = document.getElementById("cVal").value;
+        const res = await (
+          await fetch("/api/cluster/set", {
+            method: "POST",
+            body: JSON.stringify({ key, value }),
+          })
+        ).json();
+        if (res.error) alert(res.error);
+        await clusterLookup();
+      }
+
+      async function clusterAddNode() {
+        const res = await (
+          await fetch("/api/cluster/add-node", { method: "POST" })
+        ).json();
+        document.getElementById("lookupInfo").innerHTML =
+          `Προστέθηκε ο <b>${res.nodeId}</b> (Rebalance: μετακινήθηκαν <b>${res.moved}</b> κλειδιά).`;
+        loadCluster();
+      }
+
+      async function toggleNode(nodeId) {
+        await fetch("/api/cluster/toggle-node", {
+          method: "POST",
+          body: JSON.stringify({ nodeId }),
+        });
+        loadCluster();
+      }
+
+      // ---------------- LSM-TREE ----------------
+      async function loadLsm() {
+        const state = await (await fetch("/api/lsm/state")).json();
+        document.getElementById("lsmEntries").innerHTML = state.entries
+          .map((e) => `<tr><td>${e.key}</td><td>${e.value}</td></tr>`)
+          .join("");
+        document.getElementById("lsmFiles").innerHTML = state.files
+          .map(
+            (f) =>
+              `<div class="pill" style="background:#334155; color:#f8fafc;">📄 ${f}</div>`,
+          )
+          .join("");
+      }
+
+      async function lsmSet() {
+        const key = document.getElementById("lKey").value;
+        const value = document.getElementById("lVal").value;
+        if (!key) return;
+        await fetch("/api/lsm/set", {
+          method: "POST",
+          body: JSON.stringify({ key, value }),
+        });
+        loadLsm();
+      }
+
+      async function lsmDel() {
+        const key = document.getElementById("lKey").value;
+        if (!key) return;
+        await fetch("/api/lsm/delete", {
+          method: "POST",
+          body: JSON.stringify({ key }),
+        });
+        loadLsm();
+      }
+
+      // ---------------- VECTOR SEARCH ----------------
+      function getSliders() {
+        return [0, 1, 2, 3].map((i) => {
+          const val = parseFloat(document.getElementById("v" + i).value);
+          document.getElementById("v" + i + "v").textContent = val.toFixed(2);
+          return val;
+        });
+      }
+
+      async function runVectorSearch() {
+        const query = getSliders();
+        const data = await (
+          await fetch("/api/vector/search", {
+            method: "POST",
+            body: JSON.stringify({ query, topK: 6 }),
+          })
+        ).json();
+        document.getElementById("vTime").textContent = `(Wasm: ${data.ms} ms)`;
+        document.getElementById("vectorResults").innerHTML = data.results
+          .map((r) => {
+            const pct = Math.max(0, Math.min(100, r.score * 100)).toFixed(1);
+            return `<div style="margin-bottom:12px;">
+          <div style="display:flex; justify-content:space-between;"><b>${r.metadata?.title ?? r.id}</b><span>${r.score.toFixed(4)}</span></div>
+          <div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div>
+        </div>`;
+          })
+          .join("");
+      }
+
+      async function vectorUpsert() {
+        const id = document.getElementById("docId").value;
+        const title = document.getElementById("docTitle").value;
+        if (!id) return;
+        await fetch("/api/vector/upsert", {
+          method: "POST",
+          body: JSON.stringify({ id, title, vector: getSliders() }),
+        });
+        runVectorSearch();
+      }
+
+      loadCluster();
+    </script>
+  </body>
+</html>

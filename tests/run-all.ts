@@ -11,6 +11,7 @@ const TESTS = [
   "tests/test-vector.ts",
   "tests/test-quantization.ts",
   "tests/test-ivf.ts",
+  "tests/test-hnsw.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
