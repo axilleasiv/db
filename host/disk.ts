@@ -1,173 +1,255 @@
-// TypeScript Host: Storage Engine & Compaction
-//
-import { open, rename, type FileHandle } from "node:fs/promises";
-import { encodeRecord, decodeHeader } from "../build/release.js";
+import {
+  open,
+  mkdir,
+  readdir,
+  unlink,
+  readFile,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { encodeRecord, decodeHeader, verifyRecord } from "../build/release.js";
 
-const HEADER_SIZE = 9;
+const HEADER_SIZE = 13;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// Κάθε εγγραφή στο Hash Index κρατά μόνο τη θέση (offset) και το συνολικό μέγεθος στον δίσκο
+// Πλέον το Index κρατά και σε ποιο segment (fileId) βρίσκεται η εγγραφή
 interface IndexEntry {
+  fileId: number;
   offset: number;
   size: number;
 }
 
 export class BitcaskDB {
-  private filePath: string;
-  private fh: FileHandle | null = null;
-  private writeOffset = 0; // Τρέχον τέλος αρχείου (append-only)
+  private dir: string;
+  private maxSegmentSize: number;
+  private activeFileId = 1;
+  private activeFh: FileHandle | null = null;
+  private writeOffset = 0;
   private index = new Map<string, IndexEntry>();
 
-  constructor(filePath = "data.wal") {
-    this.filePath = filePath;
+  constructor(dir = "bitcask-data", maxSegmentSize = 128) {
+    this.dir = dir;
+    this.maxSegmentSize = maxSegmentSize; // Μικρό όριο (128B) για εκπαιδευτική δοκιμή
+  }
+
+  private walPath(fileId: number): string {
+    return join(this.dir, `${String(fileId).padStart(4, "0")}.wal`);
+  }
+
+  private hintPath(fileId: number): string {
+    return join(this.dir, `${String(fileId).padStart(4, "0")}.hint`);
   }
 
   /**
-   * Ανοίγει το αρχείο WAL και ανακατασκευάζει το Hash Index στη RAM (Crash Recovery).
+   * Ανοίγει τον φάκελο, φορτώνει όλα τα segments με τη σειρά (χρησιμοποιώντας Hint Files αν υπάρχουν)
+   * και ετοιμάζει το ενεργό segment για νέες εγγραφές.
    */
   async open(): Promise<void> {
-    // "a+" ανοίγει για ανάγνωση/εγγραφή και δημιουργεί το αρχείο αν δεν υπάρχει
-    this.fh = await open(this.filePath, "a+");
-    const stats = await this.fh.stat();
-    const fileSize = stats.size;
+    await mkdir(this.dir, { recursive: true });
 
+    const files = await readdir(this.dir);
+    const walIds = files
+      .filter((f) => f.endsWith(".wal"))
+      .map((f) => parseInt(f.replace(".wal", ""), 10))
+      .sort((a, b) => a - b);
+
+    for (const fileId of walIds) {
+      // Αν υπάρχει Hint File για αυτό το segment, το φορτώνουμε αστραπιαία!
+      if (files.includes(`${String(fileId).padStart(4, "0")}.hint`)) {
+        await this.loadFromHint(fileId);
+      } else {
+        await this.recoverFromWal(fileId);
+      }
+    }
+
+    // Συνεχίζουμε από το τελευταίο segment (ή ξεκινάμε το 1 αν ο φάκελος είναι άδειος)
+    this.activeFileId = walIds.length > 0 ? walIds[walIds.length - 1] : 1;
+    this.activeFh = await open(this.walPath(this.activeFileId), "a+");
+    const stats = await this.activeFh.stat();
+    this.writeOffset = stats.size;
+  }
+
+  /** Γρήγορη φόρτωση index από Hint File (χωρίς ανάγνωση του .wal) */
+  private async loadFromHint(fileId: number): Promise<void> {
+    const raw = await readFile(this.hintPath(fileId), "utf-8");
+    const entries: Array<[string, number, number]> = JSON.parse(raw);
+    for (const [key, offset, size] of entries) {
+      this.index.set(key, { fileId, offset, size });
+    }
+  }
+
+  /** Πλήρης σάρωση ενός .wal αρχείου με έλεγχο CRC32 για κάθε εγγραφή */
+  private async recoverFromWal(fileId: number): Promise<void> {
+    const fh = await open(this.walPath(fileId), "r");
+    const { size } = await fh.stat();
     let cursor = 0;
     const headerBuf = new Uint8Array(HEADER_SIZE);
 
-    // Σάρωση του WAL από την αρχή μέχρι το τέλος
-    while (cursor < fileSize) {
-      await this.fh.read(headerBuf, 0, HEADER_SIZE, cursor);
+    try {
+      while (cursor + HEADER_SIZE <= size) {
+        await fh.read(headerBuf, 0, HEADER_SIZE, cursor);
+        const [, flags, keyLen, valLen] = decodeHeader(headerBuf);
+        const recordSize = HEADER_SIZE + keyLen + valLen;
 
-      // Αποκωδικοποίηση της κεφαλίδας μέσω Wasm
-      const [flags, keyLen, valLen] = decodeHeader(headerBuf);
-      const recordSize = HEADER_SIZE + keyLen + valLen;
+        // Αν το αρχείο κόπηκε απότομα (torn write), σταματάμε με ασφάλεια
+        if (cursor + recordSize > size) {
+          console.warn(
+            `⚠️ Εντοπίστηκε ημιτελής εγγραφή στο segment ${fileId} (offset ${cursor})`,
+          );
+          break;
+        }
 
-      // Διαβάζουμε μόνο το κλειδί (δεν χρειάζεται να φορτώσουμε τις τιμές στη RAM!)
-      const keyBuf = new Uint8Array(keyLen);
-      await this.fh.read(keyBuf, 0, keyLen, cursor + HEADER_SIZE);
-      const key = decoder.decode(keyBuf);
+        const recordBuf = new Uint8Array(recordSize);
+        await fh.read(recordBuf, 0, recordSize, cursor);
 
-      if (flags === 1) {
-        // Tombstone: το κλειδί διαγράφηκε, το αφαιρούμε από το index
-        this.index.delete(key);
-      } else {
-        // Ενημερώνουμε το index με το νεότερο offset στον δίσκο
-        this.index.set(key, { offset: cursor, size: recordSize });
+        // Έλεγχος ακεραιότητας CRC32 μέσα στο Wasm
+        if (!verifyRecord(recordBuf)) {
+          throw new Error(
+            `❌ Κατεστραμμένη εγγραφή (CRC mismatch) στο segment ${fileId}, offset ${cursor}`,
+          );
+        }
+
+        const key = decoder.decode(
+          recordBuf.subarray(HEADER_SIZE, HEADER_SIZE + keyLen),
+        );
+        if (flags === 1) {
+          this.index.delete(key);
+        } else {
+          this.index.set(key, { fileId, offset: cursor, size: recordSize });
+        }
+        cursor += recordSize;
       }
-
-      cursor += recordSize;
+    } finally {
+      await fh.close();
     }
-
-    this.writeOffset = cursor;
   }
 
-  /**
-   * Προσθέτει ή ενημερώνει ένα ζεύγος key-value στο τέλος του αρχείου (O(1) σειριακή εγγραφή).
-   */
+  /** Κύλιση (rotation) σε νέο segment όταν γεμίσει το τρέχον */
+  private async rotateIfNeeded(nextRecordSize: number): Promise<void> {
+    if (this.writeOffset + nextRecordSize <= this.maxSegmentSize) return;
+
+    await this.activeFh?.close();
+    this.activeFileId++;
+    this.activeFh = await open(this.walPath(this.activeFileId), "a+");
+    this.writeOffset = 0;
+  }
+
   async set(key: string, value: string): Promise<void> {
-    if (!this.fh) throw new Error("Η βάση δεν είναι ανοιχτή.");
+    if (!this.activeFh) throw new Error("Η βάση δεν είναι ανοιχτή.");
 
-    const keyBytes = encoder.encode(key);
-    const valBytes = encoder.encode(value);
+    const record = encodeRecord(
+      encoder.encode(key),
+      encoder.encode(value),
+      false,
+    );
+    await this.rotateIfNeeded(record.length);
 
-    // Κωδικοποίηση σε bytes μέσα στο Wasm
-    const record = encodeRecord(keyBytes, valBytes, false);
-
-    // Εγγραφή στο τέλος του αρχείου και fsync για εγγύηση ανθεκτικότητας
     const offset = this.writeOffset;
-    await this.fh.write(record, 0, record.length, offset);
-    await this.fh.sync();
+    await this.activeFh.write(record, 0, record.length, offset);
+    await this.activeFh.sync();
 
-    // Ενημέρωση του in-memory Hash Index
-    this.index.set(key, { offset, size: record.length });
+    this.index.set(key, {
+      fileId: this.activeFileId,
+      offset,
+      size: record.length,
+    });
     this.writeOffset += record.length;
   }
 
-  /**
-   * Ανακτά την τιμή ενός κλειδιού με ένα μόνο disk seek (O(1)).
-   */
   async get(key: string): Promise<string | null> {
-    if (!this.fh) throw new Error("Η βάση δεν είναι ανοιχτή.");
-
     const entry = this.index.get(key);
-    if (!entry) return null; // Το κλειδί δεν υπάρχει
+    if (!entry) return null;
 
-    // Διαβάζουμε ακριβώς τα bytes της εγγραφής από το αποθηκευμένο offset
+    const fh = await open(this.walPath(entry.fileId), "r");
     const recordBuf = new Uint8Array(entry.size);
-    await this.fh.read(recordBuf, 0, entry.size, entry.offset);
+    try {
+      await fh.read(recordBuf, 0, entry.size, entry.offset);
+    } finally {
+      await fh.close();
+    }
 
-    const [, keyLen, valLen] = decodeHeader(recordBuf.subarray(0, HEADER_SIZE));
+    // Επαλήθευση CRC32 κατά την ανάγνωση
+    if (!verifyRecord(recordBuf)) {
+      throw new Error(
+        `❌ Εντοπίστηκε αλλοίωση δεδομένων (CRC error) για το κλειδί "${key}"`,
+      );
+    }
+
+    const [, , keyLen, valLen] = decodeHeader(
+      recordBuf.subarray(0, HEADER_SIZE),
+    );
     const valStart = HEADER_SIZE + keyLen;
-    const valBytes = recordBuf.subarray(valStart, valStart + valLen);
-
-    return decoder.decode(valBytes);
+    return decoder.decode(recordBuf.subarray(valStart, valStart + valLen));
   }
 
-  /**
-   * Διαγράφει ένα κλειδί γράφοντας ένα Tombstone record στο WAL.
-   */
   async delete(key: string): Promise<void> {
-    if (!this.fh) throw new Error("Η βάση δεν είναι ανοιχτή.");
-    if (!this.index.has(key)) return;
+    if (!this.activeFh || !this.index.has(key)) return;
 
-    const keyBytes = encoder.encode(key);
-    const emptyVal = new Uint8Array(0);
+    const record = encodeRecord(encoder.encode(key), new Uint8Array(0), true);
+    await this.rotateIfNeeded(record.length);
 
-    // Tombstone εγγραφή (isTombstone = true)
-    const record = encodeRecord(keyBytes, emptyVal, true);
-
-    await this.fh.write(record, 0, record.length, this.writeOffset);
-    await this.fh.sync();
+    await this.activeFh.write(record, 0, record.length, this.writeOffset);
+    await this.activeFh.sync();
 
     this.writeOffset += record.length;
     this.index.delete(key);
   }
 
   /**
-   * Compaction: Καθαρίζει παλιές/διπλότυπες εγγραφές και tombstones,
-   * γράφοντας μόνο τα ενεργά δεδομένα σε ένα νέο, μικρότερο αρχείο.
+   * Compaction όλων των segments σε ένα νέο καθαρό segment + δημιουργία Hint File.
    */
   async compact(): Promise<void> {
-    if (!this.fh) throw new Error("Η βάση δεν είναι ανοιχτή.");
+    if (!this.activeFh) throw new Error("Η βάση δεν είναι ανοιχτή.");
 
-    const tmpPath = `${this.filePath}.tmp`;
-    const tmpFh = await open(tmpPath, "w+");
+    const oldFiles = await readdir(this.dir);
+    const compactedId = this.activeFileId + 1;
+    const compactedFh = await open(this.walPath(compactedId), "w+");
+
     const newIndex = new Map<string, IndexEntry>();
+    const hintEntries: Array<[string, number, number]> = [];
     let newOffset = 0;
 
-    // Γράφουμε μόνο τις τρέχουσες, ενεργές εγγραφές του index
     for (const [key, entry] of this.index.entries()) {
+      const srcFh = await open(this.walPath(entry.fileId), "r");
       const recordBuf = new Uint8Array(entry.size);
-      await this.fh.read(recordBuf, 0, entry.size, entry.offset);
+      await srcFh.read(recordBuf, 0, entry.size, entry.offset);
+      await srcFh.close();
 
-      await tmpFh.write(recordBuf, 0, recordBuf.length, newOffset);
-      newIndex.set(key, { offset: newOffset, size: recordBuf.length });
+      await compactedFh.write(recordBuf, 0, recordBuf.length, newOffset);
+      newIndex.set(key, {
+        fileId: compactedId,
+        offset: newOffset,
+        size: recordBuf.length,
+      });
+      hintEntries.push([key, newOffset, recordBuf.length]);
       newOffset += recordBuf.length;
     }
 
-    await tmpFh.sync();
-    await tmpFh.close();
-    await this.fh.close();
+    await compactedFh.sync();
+    await compactedFh.close();
 
-    // Ατομική αντικατάσταση του παλιού αρχείου με το καθαρισμένο
-    await rename(tmpPath, this.filePath);
+    // Εγγραφή του Hint File για αστραπιαία εκκίνηση στο μέλλον
+    await writeFile(this.hintPath(compactedId), JSON.stringify(hintEntries));
 
-    // Επαναφορά κατάστασης στο νέο αρχείο
-    this.fh = await open(this.filePath, "a+");
+    // Κλείσιμο και διαγραφή όλων των παλιών segments & hint files
+    await this.activeFh.close();
+    for (const f of oldFiles) {
+      if (f.endsWith(".wal") || f.endsWith(".hint")) {
+        await unlink(join(this.dir, f));
+      }
+    }
+
+    // Το νέο segment γίνεται το ενεργό
+    this.activeFileId = compactedId;
+    this.activeFh = await open(this.walPath(compactedId), "a+");
     this.index = newIndex;
     this.writeOffset = newOffset;
   }
 
   async close(): Promise<void> {
-    if (this.fh) {
-      await this.fh.close();
-      this.fh = null;
-    }
-  }
-
-  /** Επιστρέφει το τρέχον μέγεθος του αρχείου σε bytes (χρήσιμο για έλεγχο του compaction) */
-  getFileSize(): number {
-    return this.writeOffset;
+    await this.activeFh?.close();
+    this.activeFh = null;
   }
 }

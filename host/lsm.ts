@@ -8,7 +8,7 @@ import {
   bloomMayContain,
 } from "../build/release.js";
 
-const HEADER_SIZE = 9;
+const HEADER_SIZE = 13;
 const BLOOM_BYTES = 64; // 512 bits ανά SSTable
 const BLOOM_HASHES = 3; // 3 hash συναρτήσεις
 const SPARSE_STEP = 3; // Κρατάμε στο Sparse Index 1 ανά 3 κλειδιά
@@ -157,7 +157,7 @@ export class LSMTreeDB {
     try {
       while (cursor < size) {
         await fh.read(headerBuf, 0, HEADER_SIZE, cursor);
-        const [flags, keyLen, valLen] = decodeHeader(headerBuf);
+        const [, flags, keyLen, valLen] = decodeHeader(headerBuf);
 
         const keyBuf = new Uint8Array(keyLen);
         await fh.read(keyBuf, 0, keyLen, cursor + HEADER_SIZE);
@@ -201,7 +201,7 @@ export class LSMTreeDB {
       try {
         while (cursor < size) {
           await fh.read(headerBuf, 0, HEADER_SIZE, cursor);
-          const [flags, keyLen, valLen] = decodeHeader(headerBuf);
+          const [, flags, keyLen, valLen] = decodeHeader(headerBuf);
 
           const keyBuf = new Uint8Array(keyLen);
           await fh.read(keyBuf, 0, keyLen, cursor + HEADER_SIZE);

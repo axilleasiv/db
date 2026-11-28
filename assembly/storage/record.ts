@@ -1,11 +1,23 @@
-// 1. Wasm Core: Serialization & Deserialization
-
-// Μέγεθος κεφαλίδας: 1 byte (flags) + 4 bytes (keyLen) + 4 bytes (valLen) = 9 bytes
-export const HEADER_SIZE: i32 = 9;
+// Νέα κεφαλίδα: 4B (crc32) + 1B (flags) + 4B (keyLen) + 4B (valLen) = 13 bytes
+export const HEADER_SIZE: i32 = 13;
 
 /**
- * Κωδικοποιεί μια εγγραφή σε δυαδική μορφή για εγγραφή στο WAL.
- * Δομή: [flags (1B) | keyLen (4B) | valLen (4B) | keyBytes | valBytes]
+ * Υπολογίζει το CRC32 checksum ενός τμήματος bytes (από start έως το τέλος).
+ */
+export function computeCRC32(data: Uint8Array, start: i32 = 0): u32 {
+  let crc: u32 = 0xffffffff;
+  for (let i = start; i < data.length; i++) {
+    crc ^= data[i] as u32;
+    for (let j = 0; j < 8; j++) {
+      const mask: u32 = (crc & 1) != 0 ? 0xedb88320 : 0;
+      crc = (crc >>> 1) ^ mask;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Κωδικοποιεί μια εγγραφή με CRC32 checksum στην αρχή.
  */
 export function encodeRecord(
   key: Uint8Array,
@@ -16,41 +28,25 @@ export function encodeRecord(
   const buffer = new Uint8Array(totalSize);
   const view = new DataView(buffer.buffer);
 
-  // 1 byte flag: 1 αν είναι διαγραφή (tombstone), 0 αν είναι κανονική εγγραφή
-  view.setUint8(0, isTombstone ? 1 : 0);
+  // Γράφουμε πρώτα τα metadata (από το byte 4 και μετά)
+  view.setUint8(4, isTombstone ? 1 : 0);
+  view.setUint32(5, key.length, true);
+  view.setUint32(9, value.length, true);
 
-  // 4 bytes για το μήκος του κλειδιού και 4 bytes για το μήκος της τιμής (Little-Endian)
-  view.setUint32(1, key.length, true);
-  view.setUint32(5, value.length, true);
-
-  // Αντιγραφή των raw bytes αμέσως μετά την κεφαλίδα
+  // Αντιγραφή των raw bytes του key και του value
   buffer.set(key, HEADER_SIZE);
   buffer.set(value, HEADER_SIZE + key.length);
 
-  return buffer;
-}
-
-// Πακετάρει key + value σε ένα ενιαίο byte array για εγγραφή στο WAL
-export function encodeRecord2(key: Uint8Array, value: Uint8Array): Uint8Array {
-  const headerSize = 8; // 4 bytes για keyLen + 4 bytes για valLen
-  const totalSize = headerSize + key.length + value.length;
-  const buffer = new Uint8Array(totalSize);
-  const view = new DataView(buffer.buffer);
-
-  // Γράφουμε τα μήκη σε Little-Endian μορφή
-  view.setUint32(0, key.length, true);
-  view.setUint32(4, value.length, true);
-
-  // Αντιγράφουμε τα raw bytes του key και του value
-  buffer.set(key, headerSize);
-  buffer.set(value, headerSize + key.length);
+  // Υπολογισμός CRC32 από το byte 4 έως το τέλος και εγγραφή στα bytes 0..3
+  const crc = computeCRC32(buffer, 4);
+  view.setUint32(0, crc, true);
 
   return buffer;
 }
 
 /**
- * Αποκωδικοποιεί τα πρώτα 9 bytes μιας εγγραφής (κεφαλίδα).
- * Επιστρέφει πίνακα 3 ακεραίων: [flags, keyLen, valLen].
+ * Αποκωδικοποιεί τα 13 bytes της κεφαλίδας.
+ * Επιστρέφει: [crc32, flags, keyLen, valLen]
  */
 export function decodeHeader(header: Uint8Array): Uint32Array {
   const view = new DataView(
@@ -58,11 +54,27 @@ export function decodeHeader(header: Uint8Array): Uint32Array {
     header.byteOffset,
     header.byteLength,
   );
-  const result = new Uint32Array(3);
+  const result = new Uint32Array(4);
 
-  result[0] = view.getUint8(0); // flags (0 ή 1)
-  result[1] = view.getUint32(1, true); // keyLen
-  result[2] = view.getUint32(5, true); // valLen
+  result[0] = view.getUint32(0, true); // crc32
+  result[1] = view.getUint8(4); // flags
+  result[2] = view.getUint32(5, true); // keyLen
+  result[3] = view.getUint32(9, true); // valLen
 
   return result;
+}
+
+/**
+ * Επαληθεύει ότι η εγγραφή δεν έχει αλλοιωθεί (bit rot ή μισογραμμένη εγγραφή).
+ */
+export function verifyRecord(record: Uint8Array): bool {
+  if (record.length < HEADER_SIZE) return false;
+  const view = new DataView(
+    record.buffer,
+    record.byteOffset,
+    record.byteLength,
+  );
+  const storedCrc = view.getUint32(0, true);
+  const actualCrc = computeCRC32(record, 4);
+  return storedCrc == actualCrc;
 }

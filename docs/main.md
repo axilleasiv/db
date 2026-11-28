@@ -74,6 +74,22 @@
 
 ---
 
+Bonus επίπεδο 1
+
+1. CRC32 Checksum στο Wasm Core
+   Αναβαθμίζουμε την κεφαλίδα από 9 σε 13 bytes:[crc32 (4B) | flags (1B) | keyLen (4B) | valLen (4B) | keyBytes | valBytes]
+
+Το crc32 υπολογίζεται πάνω σε όλα τα υπόλοιπα bytes (από το byte 4 μέχρι το τέλος). Αν αλλοιωθεί έστω και 1 bit στον δίσκο, το verifyRecord() το εντοπίζει αμέσως.
+
+2. Log Segmentation & Hint Files στο Host
+   Τώρα η BitcaskDB δουλεύει πάνω σε έναν φάκελο (π.χ. bitcask-data/):
+
+Segmentation: Όταν το ενεργό αρχείο (0001.wal) ξεπεράσει το maxSegmentSize, κλείνει και ανοίγει αυτόματα το 0002.wal.
+
+Hint Files: Όταν τρέχει το compact(), εκτός από το καθαρισμένο .wal αρχείο, γράφει και ένα συνοδευτικό .hint (μόνο key -> { offset, size }). Στην επόμενη εκκίνηση, το open() διαβάζει απευθείας το .hint χωρίς να σαρώνει το μεγάλο .wal.
+
+---
+
 Προχωράμε στο Επίπεδο 2: LSM-Tree (Log-Structured Merge-Tree) — την αρχιτεκτονική πίσω από βάσεις όπως η RocksDB, η Cassandra και το ScyllaDB.
 
 Το Επίπεδο 1 (Bitcask) είχε δύο βασικούς περιορισμούς: όλα τα κλειδιά έπρεπε να χωράνε στη RAM και δεν υποστήριζε αναζητήσεις εύρους (scan("a", "d")). Το LSM-Tree λύνει και τα δύο με 3 δομές:
