@@ -1,4 +1,5 @@
 *.wal
 build/*
 lsm-data
+cluster-test-data
 node_modules

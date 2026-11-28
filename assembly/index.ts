@@ -7,3 +7,4 @@ export {
 } from "./storage/record";
 
 export { bloomAdd, bloomMayContain } from "./storage/bloom";
+export { fnv1a32, findRingIndex } from "./distributed/ring";
