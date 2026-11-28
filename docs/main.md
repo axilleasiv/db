@@ -1,0 +1,65 @@
+Ο καλύτερος τρόπος να κατανοήσεις εις βάθος τις βάσεις δεδομένων είναι να χτίσεις μία **σταδιακά σε 5 επίπεδα**: ξεκινάς από ένα απλό αρχείο κειμένου στον δίσκο και καταλήγεις σε ένα κατανεμημένο σύστημα με αναζήτηση διανυσμάτων.
+
+Για εκπαιδευτικό project, η **Python** είναι ιδανική αν θέλεις να εστιάσεις καθαρά στους αλγορίθμους χωρίς πολυπλοκότητα μνήμης, ενώ η **Go** ή η **Rust** σε φέρνουν πιο κοντά σε πραγματικές συνθήκες (concurrency, TCP sockets, byte-level I/O).
+
+---
+
+## Οδικός Χάρτης: Από ένα απλό αρχείο σε Distributed Vector DB
+
+1. **Μηχανή Αποθήκευσης & Ανθεκτικότητα (Storage Engine):** Επίπεδο 1 - Single-Node Key-Value Store.
+Χτίζεις μια βάση που αποθηκεύει ζεύγη κλειδιού-τιμής σε ένα **append-only log** (αρχείο όπου μόνο προσθέτεις στο τέλος) και κρατά ένα Hash Map στη RAM με τη θέση (byte offset) κάθε κλειδιού στον δίσκο — το μοντέλο της Bitcask.
+
+* **Τι μαθαίνεις:** Γιατί η σειριακή εγγραφή στον δίσκο είναι τάξεις μεγέθους ταχύτερη από την τυχαία εγγραφή, πώς λειτουργεί το `fsync` για εγγύηση εγγραφής και πώς ανακτά δεδομένα το σύστημα μετά από crash μέσω WAL.
+* **Πρακτικό παραδοτέο:** `set(key, val)`, `get(key)`, `delete(key)` (με tombstone records) και μια διεργασία **Compaction** που καθαρίζει παλιές/διπλότυπες εγγραφές.
+
+
+2. **Ευρετήρια & Δομές Δεδομένων (Indexing):** Επίπεδο 2 - B-Trees vs. LSM-Trees.
+Ένα Hash Map δεν υποστηρίζει αναζητήσεις εύρους (π.χ. `WHERE age BETWEEN 20 AND 30`) και απαιτεί όλα τα κλειδιά να χωράνε στη RAM. Εδώ αντικαθιστάς το ευρετήριο με ταξινομημένες δομές στον δίσκο.
+
+* **Τι μαθαίνεις:** Τη θεμελιώδη σύγκρουση μεταξύ **B+ Trees** (γρήγορες αναγνώσεις, in-place updates σε σελίδες 4KB — π.χ. PostgreSQL) και LSM-Tree (γρήγορες εγγραφές — π.χ. RocksDB, Cassandra).
+* **Πρακτικό παραδοτέο:** Υλοποίηση ενός μίνι LSM-Tree (MemTable στη μνήμη, flush σε ταξινομημένα SSTables στον δίσκο, και ένα **Bloom Filter** για να απορρίπτεις γρήγορα ανύπαρκτα κλειδιά).
+
+
+3. **Συναλλαγές & Ταυτοχρονισμός (ACID & Concurrency):** Επίπεδο 3 - Πολλαπλοί Χρήστες.
+Προσθέτεις έναν TCP/HTTP server ώστε πολλοί clients να διαβάζουν και να γράφουν ταυτόχρονα χωρίς να αλλοιώνουν τα δεδομένα (race conditions).
+
+* **Τι μαθαίνεις:** Τις αρχές **ACID**, τη διαφορά μεταξύ κλειδωμάτων (Two-Phase Locking) και MVCC, καθώς και τα Isolation Levels (Read Committed, Snapshot Isolation, Serializable).
+* **Πρακτικό παραδοτέο:** Μηχανισμός `BEGIN / COMMIT / ROLLBACK` με απλά snapshots ή reader-writer locks.
+
+
+4. **Κλιμάκωση & Κατανεμημένες Βάσεις (Scaling & Distributed):** Επίπεδο 4 - Πολλαπλοί Κόμβοι.
+Όταν ένας server δεν φτάνει (vertical scaling), μοιράζεις τη βάση σε πολλούς κόμβους (horizontal scaling). Εδώ τρέχεις 3–5 instances της βάσης σου σε διαφορετικά ports.
+
+* **Replication (Αντιγραφή):** Ένας **Leader** δέχεται εγγραφές και τις στέλνει σε **Followers** για υψηλή διαθεσιμότητα και κλιμάκωση αναγνώσεων (read replicas).
+* **Sharding / Partitioning (Κατακερματισμός):** Χωρίζεις τα δεδομένα σε τμήματα με **Consistent Hashing**, ώστε η προσθήκη ή αφαίρεση κόμβου να μετακινεί ελάχιστα δεδομένα.
+* **Consensus & CAP Theorem:** Όταν κοπεί το δίκτυο μεταξύ κόμβων (Partition), επιλέγεις μεταξύ Συνέπειας (Consistency) και Διαθεσιμότητας (Availability).
+* **Πρακτικό παραδοτέο:** Υλοποίηση ενός βασικού **Raft** (Leader Election με heartbeats + Log Replication με quorum) και ενός router κόμβου με Consistent Hashing.
+
+
+5. **Μηχανή Διανυσμάτων (Vector Database):** Επίπεδο 5 - Σημασιολογική Αναζήτηση.
+Οι κλασικές βάσεις ψάχνουν ακριβή ταύτιση (`id = 42`). Οι Vector Databases αποθηκεύουν λίστες αριθμών (embeddings, π.χ. 768 ή 1536 διαστάσεων) και ψάχνουν τα **πλησιέστερα** διανύσματα στον χώρο.
+
+* **Τι μαθαίνεις:** Μετρικές απόστασης (Cosine Similarity, Ευκλείδεια απόσταση $L_2$, Dot Product), γιατί η εξαντλητική σύγκριση $O(N)$ καταρρέει σε εκατομμύρια διανύσματα, και πώς λειτουργεί το **ANN** (Approximate Nearest Neighbor) που θυσιάζει 1–2% ακρίβεια για 100x ταχύτητα.
+* **Πρακτικό παραδοτέο:** Πρώτα brute-force αναζήτηση με Cosine Similarity, και έπειτα ευρετήριο **IVF** (ομαδοποίηση με k-means) ή HNSW.
+
+
+---
+
+## Συγκριτικός Πίνακας Αρχιτεκτονικών Επιλογών
+
+Κάθε βάση δεδομένων στην αγορά είναι ουσιαστικά ένας διαφορετικός συνδυασμός των παραπάνω μηχανισμών, ανάλογα με το τι θυσιάζει (trade-offs):
+
+| Αρχιτεκτονική | Κύρια Δομή | Τρόπος Κλιμάκωσης | Κύριο Trade-off | Παραδείγματα |
+| --- | --- | --- | --- | --- |
+| **Σχεσιακή (OLTP)** | B+ Tree + WAL + MVCC | Κυρίως Vertical + Read Replicas | Ισχυρή συνέπεια (ACID), δυσκολότερο sharding | PostgreSQL, MySQL |
+| **Wide-Column / KV** | LSM-Tree + MemTable | Horizontal (Sharding + Quorum) | Τεράστια ταχύτητα εγγραφής, συχνά Eventual Consistency | Cassandra, DynamoDB |
+| **Distributed SQL** | LSM/B-Tree + Raft/Paxos | Horizontal Sharding + Consensus | ACID σε πολλούς κόμβους, αυξημένο network latency | CockroachDB, TiDB |
+| **Vector Database** | HNSW / IVF + Quantization | Sharding ανά συλλογή/segment | Υψηλή κατανάλωση RAM, προσεγγιστικά αποτελέσματα (ANN) | Qdrant, Milvus, pgvector |
+
+---
+
+## Προτεινόμενη Βιβλιογραφία για το Εγχειρίδιο
+
+* **Designing Data-Intensive Applications (Martin Kleppmann):** Το κορυφαίο βιβλίο για να κατανοήσεις βαθιά το scaling, το replication, το sharding και τα distributed systems.
+* **Database Internals (Alex Petrov):** Εμβαθύνει σε B-Trees, LSM-Trees και αλγορίθμους κατανεμημένης συναίνεσης (Raft, Paxos).
+* **Build Your Own Database From Scratch (James Smith):** Πρακτικός οδηγός με κώδικα για να δεις πώς μεταφράζονται οι θεωρητικές δομές σε bytes στον δίσκο.ó
