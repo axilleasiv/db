@@ -1,45 +1,39 @@
-import { unlink } from "node:fs/promises";
-import { BitcaskDB } from "./disk.ts";
+import { rm } from "node:fs/promises";
+import { LSMTreeDB } from "./lsm.ts";
 
 async function main() {
-  const dbPath = "data.wal";
+  const dir = "lsm-data";
+  await rm(dir, { recursive: true, force: true });
 
-  // Καθαρίζουμε τυχόν παλιό αρχείο από το προηγούμενο τεστ
-  await unlink(dbPath).catch(() => {});
+  // MemTable με όριο 4 εγγραφές για να δούμε εύκολα πολλαπλά SSTables
+  const db = new LSMTreeDB(dir, 4);
+  await db.init();
 
-  const db = new BitcaskDB(dbPath);
-  await db.open();
+  // 1ο batch -> δημιουργεί sstable-1.db
+  await db.set("apple", "μήλο");
+  await db.set("cherry", "κεράσι");
+  await db.set("banana", "μπανάνα");
+  await db.set("fig", "σύκο");
 
-  // 1. Εγγραφές και επαναλαμβανόμενες ενημερώσεις στο ίδιο κλειδί
-  await db.set("user:1", "Nikos");
-  await db.set("user:1", "Nikos Papadopoulos"); // Παλιά τιμή μένει στο WAL ως σκουπίδι
-  await db.set("user:2", "Maria");
-  await db.set("user:3", "Kostas");
+  // 2ο batch -> δημιουργεί sstable-2.db (ενημερώνει το banana & διαγράφει το cherry)
+  await db.set("banana", "μπανάνα Κρήτης");
+  await db.delete("cherry");
+  await db.set("date", "χουρμάς");
+  await db.set("grape", "σταφύλι");
 
-  // 2. Διαγραφή με Tombstone
-  await db.delete("user:2");
+  // Μένει στο MemTable (δεν έχει γίνει ακόμα flush)
+  await db.set("elderberry", "σαμπούκος");
 
-  console.log("Πριν το Compaction:");
-  console.log("  user:1 =", await db.get("user:1"));
-  console.log("  user:2 =", await db.get("user:2")); // null
-  console.log("  Μέγεθος WAL:", db.getFileSize(), "bytes");
+  console.log("Αναζητήσεις:");
+  console.log("  banana =", await db.get("banana")); // μπανάνα Κρήτης (από sstable-2)
+  console.log("  cherry =", await db.get("cherry")); // null (tombstone στο sstable-2)
+  console.log("  mango  =", await db.get("mango")); // null (κόβεται από Bloom Filter!)
 
-  // 3. Compaction: καθαρισμός παλιών τιμών & tombstones
-  await db.compact();
-
-  console.log("\nΜετά το Compaction:");
-  console.log("  Μέγεθος WAL:", db.getFileSize(), "bytes");
-  await db.close();
-
-  // 4. Προσομοίωση Crash & Recovery: ανοίγουμε νέο instance από το ίδιο αρχείο
-  const recoveredDb = new BitcaskDB(dbPath);
-  await recoveredDb.open();
-
-  console.log("\nΜετά από επανεκκίνηση (Recovery):");
-  console.log("  user:1 =", await recoveredDb.get("user:1"));
-  console.log("  user:2 =", await recoveredDb.get("user:2"));
-  console.log("  user:3 =", await recoveredDb.get("user:3"));
-  await recoveredDb.close();
+  console.log("\nRange Query (banana έως fig):");
+  const range = await db.scan("banana", "fig");
+  for (const [k, v] of range) {
+    console.log(`  ${k} -> ${v}`);
+  }
 }
 
 main().catch(console.error);
