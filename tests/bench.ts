@@ -14,7 +14,15 @@ import {
   batchCosineSimilarity,
   quantizeInt8,
   batchCosineSimilarityInt8,
+  initSimdBuffers,
+  simdSearchZeroCopy,
+  // __getArrayView, // ή απευθείας μέσω του memory export αν χρειάζεται
 } from "../build/release.js";
+
+// Πιο καθαρά και σίγουρα με τα ESM bindings της AssemblyScript:
+// αν κάνουμε import * as wasmModule from "../build/release.js";
+// έχουμε πρόσβαση και στο wasmModule.memory.buffer:
+
 import { IVFIndex } from "../host/ivf.ts";
 
 // Βοηθητική συνάρτηση μέτρησης μέσου χρόνου (με warmup για δίκαιη σύγκριση V8 JIT vs Wasm)
@@ -152,6 +160,60 @@ async function runBenchmarks() {
     },
   ]);
 
+  const rawPtrs = initSimdBuffers(VECTOR_COUNT, DIM) as unknown as number[];
+  const [matrixPtr, queryPtr, scoresPtr] = rawPtrs;
+
+  const wasmMemBuf = (await import("../build/release.js")).memory.buffer;
+  const zcMatrixView = new Float32Array(
+    wasmMemBuf,
+    matrixPtr,
+    VECTOR_COUNT * DIM,
+  );
+  const zcQueryView = new Float32Array(wasmMemBuf, queryPtr, DIM);
+  const zcScoresView = new Float32Array(wasmMemBuf, scoresPtr, VECTOR_COUNT);
+
+  // Αντιγραφή των 25.6 MB ΜΙΑ ΜΟΝΟ ΦΟΡΑ (εκτός μέτρησης search)
+  zcMatrixView.set(flatF32);
+
+  const msZeroCopySimd = measure(
+    () => {
+      zcQueryView.set(queryF32); // Αντιγράφει μόνο 64 floats (256 bytes)!
+      simdSearchZeroCopy(VECTOR_COUNT, DIM);
+    },
+    5,
+    2,
+  );
+
+  // Έλεγχος ότι τα scores της SIMD ταυτίζονται με την Pure JS
+  const jsScoresCheck = batchCosineSimilarityJS(queryF32, flatF32, DIM);
+  const maxSimdDiff = Math.max(
+    ...Array.from({ length: 100 }, (_, i) =>
+      Math.abs(zcScoresView[i] - jsScoresCheck[i]),
+    ),
+  );
+
+  console.log("\n1️⃣b Zero-Copy + Wasm SIMD (100.000 διανύσματα × 64D):");
+  console.table([
+    {
+      Engine: "Pure JS (Float32)",
+      "Χρόνος Search (ms)": Number(msJsF32.toFixed(2)),
+      Speedup: "1.00x",
+    },
+    {
+      Engine: "Wasm Copy (Float32)",
+      "Χρόνος Search (ms)": Number(msWasmF32.toFixed(2)),
+      Speedup: `${(msJsF32 / msWasmF32).toFixed(2)}x`,
+    },
+    {
+      Engine: "Wasm Zero-Copy + SIMD (f32x4)",
+      "Χρόνος Search (ms)": Number(msZeroCopySimd.toFixed(2)),
+      Speedup: `${(msJsF32 / msZeroCopySimd).toFixed(2)}x`,
+    },
+  ]);
+  console.log(
+    `   Μέγιστη διαφορά score vs Pure JS: ${maxSimdDiff.toExponential(2)}`,
+  );
+
   // ==================================================================
   // 2. Brute-Force vs IVF Index (100.000 Διανύσματα, K=16 Clusters)
   // ==================================================================
@@ -217,7 +279,7 @@ async function runBenchmarks() {
   const encoder = new TextEncoder();
   const keyBytes = encoder.encode("user:benchmark:12345");
   const valBytes = new Uint8Array(1024).fill(65); // 1KB payload
-  const encodedRecord = encodeRecord(keyBytes, valBytes, 0);
+  const encodedRecord = encodeRecord(keyBytes, valBytes, false);
   const CRC_ITERS = 10_000;
 
   const msCrcJs = measure(
@@ -326,3 +388,11 @@ runBenchmarks().catch((err) => {
 
 // Αν θέλεις, μπορούμε να μετατρέψουμε το 14.56ms του Wasm σε ~1–2ms(3x–5x ταχύτερο από την Pure JS)
 // με δύο κινήσεις: Zero - Copy(μόνιμη μήτρα στο Wasm) + Wasm SIMD(v128 / f32x4).
+//
+
+// ==================================================================
+// 1b. Zero-Copy + Wasm SIMD (v128 / f32x4) σε 100.000 διανύσματα
+// ==================================================================
+// Σημείωση: ανάλογα με τα bindings του asc, τα StaticArray pointers μπορεί να είναι
+// ήδη lifted σε JS array ή να χρειάζονται __liftStaticArray.
+// Αν το `initSimdBuffers` επιστρέφει [matrixPtr, queryPtr, scoresPtr] ως αριθμούς:

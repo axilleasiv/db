@@ -69,3 +69,115 @@ export function batchCosineSimilarity(
 
   return scores;
 }
+
+// =====================================================================
+// Zero-Copy + Wasm SIMD (v128 / f32x4) Engine
+// =====================================================================
+
+// Μόνιμοι buffers στη linear memory του Wasm (καρφιτσωμένοι με __pin)
+let pinnedMatrixPtr: usize = 0;
+let pinnedQueryPtr: usize = 0;
+let pinnedScoresPtr: usize = 0;
+
+/**
+ * Δεσμεύει μόνιμους buffers στη μνήμη του Wasm για:
+ * - matrix: count * dim * 4 bytes
+ * - query:  dim * 4 bytes
+ * - scores: count * 4 bytes
+ * Επιστρέφει τους pointers (byte offsets) ώστε ο JS host να φτιάξει Float32Array views.
+ */
+export function initSimdBuffers(count: i32, dim: i32): StaticArray<usize> {
+  if (pinnedMatrixPtr != 0) __unpin(pinnedMatrixPtr);
+  if (pinnedQueryPtr != 0) __unpin(pinnedQueryPtr);
+  if (pinnedScoresPtr != 0) __unpin(pinnedScoresPtr);
+
+  const matrixBuf = new ArrayBuffer(count * dim * 4);
+  const queryBuf = new ArrayBuffer(dim * 4);
+  const scoresBuf = new ArrayBuffer(count * 4);
+
+  pinnedMatrixPtr = __pin(changetype<usize>(matrixBuf));
+  pinnedQueryPtr = __pin(changetype<usize>(queryBuf));
+  pinnedScoresPtr = __pin(changetype<usize>(scoresBuf));
+
+  const ptrs = new StaticArray<usize>(3);
+  ptrs[0] = pinnedMatrixPtr;
+  ptrs[1] = pinnedQueryPtr;
+  ptrs[2] = pinnedScoresPtr;
+  return ptrs;
+}
+
+// Οριζόντιο άθροισμα 4 lanes ενός v128 (f32x4)
+@inline
+function hsumF32x4(v: v128): f32 {
+  return (
+    f32x4.extract_lane(v, 0) +
+    f32x4.extract_lane(v, 1) +
+    f32x4.extract_lane(v, 2) +
+    f32x4.extract_lane(v, 3)
+  );
+}
+
+/**
+ * Εκτελεί batch cosine similarity ΑΠΕΥΘΕΙΑΣ πάνω στους pinned buffers
+ * χρησιμοποιώντας 128-bit SIMD (4 floats ανά κύκλο).
+ * Μηδενική αντιγραφή πίνακα κατά την αναζήτηση!
+ */
+export function simdSearchZeroCopy(count: i32, dim: i32): void {
+  if (pinnedMatrixPtr == 0 || pinnedQueryPtr == 0 || pinnedScoresPtr == 0) return;
+
+  const simdSteps: i32 = dim & ~3; // Πολλαπλάσιο του 4 (π.χ. 64 -> 64, 6 -> 4)
+
+  // 1. Μέτρο του query με SIMD
+  let qNormVec: v128 = f32x4.splat(0.0);
+  for (let d: i32 = 0; d < simdSteps; d += 4) {
+    const qv: v128 = v128.load(pinnedQueryPtr + (<usize>d << 2));
+    qNormVec = f32x4.add(qNormVec, f32x4.mul(qv, qv));
+  }
+  let qNormSq: f32 = hsumF32x4(qNormVec);
+  for (let d: i32 = simdSteps; d < dim; d++) {
+    const q: f32 = load<f32>(pinnedQueryPtr + (<usize>d << 2));
+    qNormSq += q * q;
+  }
+
+  const qNorm: f32 = Mathf.sqrt(qNormSq);
+  if (qNorm == 0.0) {
+    for (let i: i32 = 0; i < count; i++) {
+      store<f32>(pinnedScoresPtr + (<usize>i << 2), 0.0);
+    }
+    return;
+  }
+
+  // 2. Υπολογισμός score για κάθε διάνυσμα i με f32x4
+  const strideBytes: usize = <usize>(dim * 4);
+  for (let i: i32 = 0; i < count; i++) {
+    const rowPtr: usize = pinnedMatrixPtr + <usize>i * strideBytes;
+
+    let dotVec: v128 = f32x4.splat(0.0);
+    let vNormVec: v128 = f32x4.splat(0.0);
+
+    for (let d: i32 = 0; d < simdSteps; d += 4) {
+      const byteOff: usize = <usize>d << 2;
+      const qv: v128 = v128.load(pinnedQueryPtr + byteOff);
+      const vv: v128 = v128.load(rowPtr + byteOff);
+
+      dotVec = f32x4.add(dotVec, f32x4.mul(qv, vv));
+      vNormVec = f32x4.add(vNormVec, f32x4.mul(vv, vv));
+    }
+
+    let dot: f32 = hsumF32x4(dotVec);
+    let vNormSq: f32 = hsumF32x4(vNormVec);
+
+    // Υπόλοιπες διαστάσεις (αν το dim δεν διαιρείται ακριβώς με το 4)
+    for (let d: i32 = simdSteps; d < dim; d++) {
+      const byteOff: usize = <usize>d << 2;
+      const q: f32 = load<f32>(pinnedQueryPtr + byteOff);
+      const v: f32 = load<f32>(rowPtr + byteOff);
+      dot += q * v;
+      vNormSq += v * v;
+    }
+
+    const denom: f32 = qNorm * Mathf.sqrt(vNormSq);
+    const score: f32 = denom == 0.0 ? (0.0 as f32) : dot / denom;
+    store<f32>(pinnedScoresPtr + (<usize>i << 2), score);
+  }
+}

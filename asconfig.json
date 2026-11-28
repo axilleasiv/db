@@ -12,6 +12,7 @@
   },
   "options": {
     "bindings": "esm",
-    "exportRuntime": true
+    "exportRuntime": true,
+    "enable": ["simd"]
   }
 }
