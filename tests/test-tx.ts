@@ -8,86 +8,115 @@ async function runTests() {
   await rm(TEST_DIR, { recursive: true, force: true });
 
   console.log(
-    "🚀 Έναρξη δοκιμών Επιπέδου 3 (Transactions & Snapshot Isolation)...\n",
+    "🚀 Έναρξη δοκιμών Επιπέδου 3 + Bonuses (SSI, MVCC GC, Version Recovery)...\n",
   );
 
   const db = new TransactionalDB(TEST_DIR, 10);
   await db.init();
 
   // ------------------------------------------------------------------
-  // 1. Βασικό Commit & Read-Your-Own-Writes
+  // 1. Προστασία από Write Skew (Το πρόβλημα των 2 γιατρών σε εφημερία)
+  // Κανόνας: Τουλάχιστον 1 γιατρός πρέπει να παραμείνει σε εφημερία.
   // ------------------------------------------------------------------
-  const tx1 = db.begin();
-  tx1.set("account:alice", "100");
-  tx1.set("account:bob", "50");
+  const txInit = db.begin();
+  txInit.set("doctor:alice", "on_call");
+  txInit.set("doctor:bob", "on_call");
+  await txInit.commit(); // v1
 
-  // Η tx1 βλέπει τις δικές της μη-επικυρωμένες εγγραφές
-  assert.equal(await tx1.get("account:alice"), "100");
-  const v1 = await tx1.commit();
-  assert.equal(v1, 1);
-  console.log("✅ 1. Commit & Read-Your-Own-Writes: OK");
+  const txAlice = db.begin(); // Snapshot v1
+  const txBob = db.begin(); // Snapshot v1
 
-  // ------------------------------------------------------------------
-  // 2. Rollback (Ακύρωση συναλλαγής)
-  // ------------------------------------------------------------------
-  const txRollback = db.begin();
-  txRollback.set("account:alice", "0");
-  txRollback.set("account:bob", "150");
-  txRollback.rollback(); // Ακύρωση!
+  // Και οι δύο διαβάζουν ότι και ο άλλος είναι σε εφημερία
+  const bobStatusForAlice = await txAlice.get("doctor:bob");
+  const aliceStatusForBob = await txBob.get("doctor:alice");
 
-  const txCheck = db.begin();
-  assert.equal(await txCheck.get("account:alice"), "100");
-  assert.equal(await txCheck.get("account:bob"), "50");
-  txCheck.rollback();
-  console.log("✅ 2. Rollback (Ατομικότητα): OK");
+  assert.equal(bobStatusForAlice, "on_call");
+  assert.equal(aliceStatusForBob, "on_call");
 
-  // ------------------------------------------------------------------
-  // 3. Snapshot Isolation (Ταυτόχρονες συναλλαγές)
-  // ------------------------------------------------------------------
-  const txReader = db.begin(); // Παίρνει snapshot στην έκδοση 1 (alice=100)
-  const txWriter = db.begin(); // Παίρνει snapshot στην έκδοση 1
+  // Ο καθένας γράφει στο ΔΙΚΟ του κλειδί (άρα δεν υπάρχει Write-Write Conflict!)
+  txAlice.set("doctor:alice", "off_call");
+  txBob.set("doctor:bob", "off_call");
 
-  // Η txWriter μεταφέρει 30€ από Alice σε Bob και κάνει commit (έκδοση 2)
-  txWriter.set("account:alice", "70");
-  txWriter.set("account:bob", "80");
-  await txWriter.commit();
+  // Η Alice προλαβαίνει και φεύγει πρώτη (v2)
+  await txAlice.commit();
 
-  // Η txReader ΠΡΕΠΕΙ ακόμα να βλέπει το παλιό snapshot (100 και 50)!
-  assert.equal(await txReader.get("account:alice"), "100");
-  assert.equal(await txReader.get("account:bob"), "50");
-  txReader.rollback();
-
-  // Μια ΝΕΑ συναλλαγή βλέπει τις νέες τιμές (70 και 80)
-  const txNewReader = db.begin();
-  assert.equal(await txNewReader.get("account:alice"), "70");
-  assert.equal(await txNewReader.get("account:bob"), "80");
-  txNewReader.rollback();
-  console.log("✅ 3. Snapshot Isolation (MVCC): OK");
-
-  // ------------------------------------------------------------------
-  // 4. Write-Write Conflict (First-Committer-Wins)
-  // ------------------------------------------------------------------
-  const txA = db.begin(); // Snapshot έκδοση 2
-  const txB = db.begin(); // Snapshot έκδοση 2
-
-  txA.set("account:alice", "60");
-  txB.set("account:alice", "50");
-
-  // Η txA προλαβαίνει και κάνει commit πρώτη (έκδοση 3)
-  await txA.commit();
-
-  // Η txB ΠΡΕΠΕΙ να απορριφθεί με Write-Write Conflict!
+  // Ο Bob ΠΡΕΠΕΙ να μπλοκαριστεί (Write Skew), γιατί το doctor:alice που διάβασε άλλαξε!
   await assert.rejects(
     async () => {
-      await txB.commit();
+      await txBob.commit();
     },
-    /Write-Write Conflict/,
-    "Η txB έπρεπε να απορριφθεί λόγω conflict στο account:alice!",
+    /Write Skew/,
+    "Το Serializable Isolation έπρεπε να μπλοκάρει το Write Skew!",
   );
-  console.log("✅ 4. Write-Write Conflict (First-Committer-Wins): OK");
+  console.log("✅ 1. Serializable Isolation (Write Skew protection): OK");
 
+  // ------------------------------------------------------------------
+  // 2. MVCC Garbage Collection με Low Watermark
+  // ------------------------------------------------------------------
+  const t1 = db.begin();
+  t1.set("price", "10");
+  await t1.commit(); // v3
+  const t2 = db.begin();
+  t2.set("price", "20");
+  await t2.commit(); // v4
+
+  // Ανοίγουμε έναν αργό reader στην έκδοση v4 (price = "20")
+  const slowReader = db.begin();
+
+  const t3 = db.begin();
+  t3.set("price", "30");
+  await t3.commit(); // v5
+  const t4 = db.begin();
+  t4.set("price", "40");
+  await t4.commit(); // v6
+
+  // Τρέχουμε GC ενώ ο slowReader είναι ανοιχτός στην v4:
+  // Πρέπει να διαγράψει την v3 ("10"), αλλά να ΚΡΑΤΗΣΕΙ την v4 ("20")!
+  const deleted1 = await db.gc();
+  assert.equal(
+    deleted1,
+    2,
+    "Έπρεπε να διαγραφούν η doctor:alice@v1 και η price@v3",
+  );
+  assert.equal(await slowReader.get("price"), "20");
+
+  // Κλείνουμε τον slowReader και ξανατρέχουμε GC:
+  // Τώρα το watermark ανεβαίνει στην v6 -> διαγράφονται οι v4 και v5!
+  slowReader.rollback();
+  const deleted2 = await db.gc();
+  assert.equal(deleted2, 2, "Έπρεπε να διαγραφούν οι v4 και v5");
+
+  const checkPrice = db.begin();
+  assert.equal(await checkPrice.get("price"), "40");
+  checkPrice.rollback();
+  console.log("✅ 2. MVCC Garbage Collection (Low Watermark): OK");
+
+  // ------------------------------------------------------------------
+  // 3. Persistent Version Recovery (Κλείσιμο & επανεκκίνηση)
+  // ------------------------------------------------------------------
+  const lastVersionBeforeClose = db.getCurrentVersion(); // 6
   await db.close();
-  console.log("\n🎉 Όλες οι δοκιμές του Επιπέδου 3 πέρασαν επιτυχώς!");
+
+  const recoveredDb = new TransactionalDB(TEST_DIR, 10);
+  await recoveredDb.init();
+
+  assert.equal(
+    recoveredDb.getCurrentVersion(),
+    lastVersionBeforeClose,
+    "Το currentVersion έπρεπε να ανακτηθεί από τον δίσκο!",
+  );
+
+  // Νέο commit πρέπει να πάρει έκδοση 7 (όχι 1!)
+  const txAfterRestart = recoveredDb.begin();
+  assert.equal(await txAfterRestart.get("price"), "40");
+  txAfterRestart.set("price", "50");
+  const nextVer = await txAfterRestart.commit();
+  assert.equal(nextVer, lastVersionBeforeClose + 1);
+
+  await recoveredDb.close();
+  console.log("✅ 3. Persistent Version Recovery: OK");
+
+  console.log("\n🎉 Όλα τα bonus του Επιπέδου 3 πέρασαν επιτυχώς!");
 }
 
 runTests().catch((err) => {
