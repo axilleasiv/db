@@ -161,6 +161,9 @@
       <button class="tab" onclick="switchTab('vector')">
         3. Vector Search (Wasm)
       </button>
+      <button class="tab" onclick="switchTab('raft')">
+        4. Raft Consensus (Live)
+      </button>
     </div>
 
     <!-- TAB 1: CONSISTENT HASHING -->
@@ -298,6 +301,52 @@
       </div>
     </div>
 
+    <!-- TAB 4: RAFT CONSENSUS -->
+    <div id="tab-raft" class="panel" style="grid-template-columns: 1fr">
+      <div class="card">
+        <div
+          style="
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 12px;
+          "
+        >
+          <h2 style="margin: 0">
+            Raft Cluster (5 Κόμβοι — Quorum = 3)
+            <span
+              id="raftStatus"
+              style="font-size: 0.85rem; color: var(--muted)"
+            ></span>
+          </h2>
+          <div class="row" style="margin: 0">
+            <input
+              id="rKey"
+              placeholder="Κλειδί (π.χ. cfg:mode)"
+              value="cfg:mode"
+            />
+            <input id="rVal" placeholder="Τιμή (π.χ. prod)" value="prod" />
+            <button onclick="raftPropose()">Propose στον Leader</button>
+          </div>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--muted); margin-top: 0">
+          Ρίξε τον <b>👑 Leader</b> για να δεις αυτόματη εκλογή νέου Leader σε
+          επόμενο Term. Αν ρίξεις 3 κόμβους (μένουν 2/5), χάνεται το Quorum και
+          τα νέα writes δεν γίνονται commit!
+        </p>
+        <div
+          id="raftGrid"
+          style="
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 12px;
+          "
+        ></div>
+      </div>
+    </div>
+
     <script>
       const COLORS = [
         "#38bdf8",
@@ -310,23 +359,115 @@
       const nodeColor = (id) =>
         COLORS[(parseInt(id.split("-")[1] || "1", 10) - 1) % COLORS.length];
       let lastLookup = null;
+      let raftTimer = null;
 
       function switchTab(name) {
+        const tabs = ["cluster", "lsm", "vector", "raft"];
         document
           .querySelectorAll(".tab")
-          .forEach((t, i) =>
-            t.classList.toggle(
-              "active",
-              ["cluster", "lsm", "vector"][i] === name,
-            ),
-          );
+          .forEach((t, i) => t.classList.toggle("active", tabs[i] === name));
         document
           .querySelectorAll(".panel")
           .forEach((p) => p.classList.remove("active"));
         document.getElementById("tab-" + name).classList.add("active");
+
+        if (raftTimer) {
+          clearInterval(raftTimer);
+          raftTimer = null;
+        }
+
         if (name === "cluster") loadCluster();
         if (name === "lsm") loadLsm();
         if (name === "vector") runVectorSearch();
+        if (name === "raft") {
+          loadRaft();
+          raftTimer = setInterval(loadRaft, 400); // Live ενημέρωση κάθε 400ms
+        }
+      }
+
+      // ---------------- RAFT CONSENSUS ----------------
+      async function loadRaft() {
+        const data = await (await fetch("/api/raft/state")).json();
+        const leader = data.nodes.find((n) => n.role === "Leader");
+        const onlineCount = data.nodes.filter((n) => !n.offline).length;
+
+        document.getElementById("raftStatus").textContent =
+          `— Ζωντανοί: ${onlineCount}/5 | Leader: ${leader ? leader.id + " (Term " + leader.term + ")" : "⚠️ Κανένας"}`;
+
+        document.getElementById("raftGrid").innerHTML = data.nodes
+          .map((n) => {
+            const isLeader = n.role === "Leader";
+            const border = n.offline
+              ? "#ef4444"
+              : isLeader
+                ? "#fbbf24"
+                : "#334155";
+            const badgeBg = n.offline
+              ? "#ef4444"
+              : isLeader
+                ? "#fbbf24"
+                : n.role === "Candidate"
+                  ? "#a78bfa"
+                  : "#38bdf8";
+            const badgeIcon = n.offline
+              ? "🔴 Offline"
+              : isLeader
+                ? "👑 Leader"
+                : n.role === "Candidate"
+                  ? "🗳️ Candidate"
+                  : "🟢 Follower";
+
+            const logsHtml =
+              n.log.length === 0
+                ? `<span style="color:var(--muted); font-size:0.8rem;">(άδειο log)</span>`
+                : n.log
+                    .map((entry, idx) => {
+                      const committed = idx <= n.commitIndex;
+                      return `<div style="font-size:0.78rem; padding:3px 6px; margin:2px 0; border-radius:4px; background:${committed ? "#064e3b" : "#78350f"};">
+                      #${idx} [T${entry.term}] <b>${entry.key}</b>=${entry.value} ${committed ? "✔" : "⏳"}
+                    </div>`;
+                    })
+                    .join("");
+
+            return `<div style="background:#0f172a; border:2px solid ${border}; border-radius:10px; padding:12px; opacity:${n.offline ? 0.6 : 1};">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                  <b>${n.id}</b>
+                  <span class="pill" style="background:${badgeBg}; color:#0f172a;">${badgeIcon}</span>
+                </div>
+                <div style="font-size:0.82rem; color:var(--muted); margin-bottom:8px;">
+                  Term: <b style="color:var(--text)">${n.term}</b> &nbsp;|&nbsp;
+                  Vote: <b style="color:var(--text)">${n.votedFor ?? "-"}</b> &nbsp;|&nbsp;
+                  Commit: <b style="color:var(--text)">${n.commitIndex}</b>
+                </div>
+                <div style="margin-bottom:10px; max-height:130px; overflow-y:auto;">${logsHtml}</div>
+                <button class="${n.offline ? "" : "danger"}" style="width:100%;" onclick="raftToggle('${n.id}')">
+                  ${n.offline ? "Reconnect" : "Crash Node"}
+                </button>
+              </div>`;
+          })
+          .join("");
+      }
+
+      async function raftPropose() {
+        const key = document.getElementById("rKey").value;
+        const value = document.getElementById("rVal").value;
+        if (!key) return;
+        const res = await (
+          await fetch("/api/raft/propose", {
+            method: "POST",
+            body: JSON.stringify({ key, value }),
+          })
+        ).json();
+        if (res.error) alert(res.error);
+        loadRaft();
+      }
+
+      async function raftToggle(nodeId) {
+        await fetch("/api/raft/toggle-node", {
+          method: "POST",
+          body: JSON.stringify({ nodeId }),
+        });
+        loadRaft();
       }
 
       // ---------------- CLUSTER ----------------

@@ -13,6 +13,11 @@
 //   — μετά πάτα `Kill` και σε δεύτερο για να δεις το Quorum error.
 // * Στο **Tab 2**, βάλε 5–6 κλειδιά για να δεις να εμφανίζονται ζωντανά τα νέα `sstable-*.sst` αρχεία στον δίσκο.
 // * Στο **Tab 3**, σύρε τα sliders για να βλέπεις το Wasm `batchCosineSimilarity` να ανακατατάσσει τα documents σε < 1ms.
+// Κάνε 1–2 Propose στον Leader — θα δεις τις εγγραφές να εμφανίζονται πράσινες (✔ committed) και στους 5 κόμβους.
+// Στο ** Tab 4 ** Πάτα Crash Node πάνω στον κόμβο με το 👑 Leader — μέσα σε κλάσματα δευτερολέπτου το Term αυξάνεται
+// και ένας άλλος κόμβος παίρνει το στέμμα.Ρίξε 3 κόμβους ταυτόχρονα(ώστε να μείνουν 2 / 5 ζωντανοί) και πάτα Propose:
+// αν υπάρχει ακόμα παλιός Leader, η εγγραφή θα μείνει πορτοκαλί(⏳ uncommitted) επειδή δεν υπάρχει πλειοψηφία(3 / 5)
+// — και μόλις πατήσεις Reconnect στον 3ο κόμβο, θα γίνει αυτόματα πράσινη(✔) σε όλους!
 
 import http from "node:http";
 import { readFile, readdir } from "node:fs/promises";
@@ -20,6 +25,7 @@ import { join } from "node:path";
 import { LSMTreeDB } from "./lsm.ts";
 import { ShardedCluster } from "./cluster.ts";
 import { VectorDB } from "./vector.ts";
+import { RaftNetwork, RaftNode } from "./raft.ts";
 import { fnv1a32 } from "../build/release.js";
 
 const PORT = 3000;
@@ -39,8 +45,22 @@ const vectorDb = new VectorDB(VECTOR_DIR, 4);
 const activeNodes = new Set<string>(["node-1", "node-2", "node-3"]);
 const deadNodes = new Set<string>();
 
+// ------------------------------------------------------------------
+// Raft Consensus Cluster (5 κόμβοι -> Quorum = 3)
+// ------------------------------------------------------------------
+const raftNetwork = new RaftNetwork();
+const raftNodes = [
+  new RaftNode("raft-1", raftNetwork),
+  new RaftNode("raft-2", raftNetwork),
+  new RaftNode("raft-3", raftNetwork),
+  new RaftNode("raft-4", raftNetwork),
+  new RaftNode("raft-5", raftNetwork),
+];
+const raftOffline = new Set<string>();
+
 async function initEngines() {
   await lsm.init();
+  raftNodes.forEach((node) => node.start());
 
   for (const id of activeNodes) {
     await cluster.addNode(id);
@@ -225,6 +245,55 @@ const server = http.createServer(async (req, res) => {
       const { id, title, vector } = await readJson(req);
       await vectorDb.upsert(id, vector, { title });
       return sendJson(res, { ok: true });
+    }
+
+    // ================================================================
+    // API: Raft Consensus Visualizer
+    // ================================================================
+    if (req.method === "GET" && path === "/api/raft/state") {
+      return sendJson(res, {
+        nodes: raftNodes.map((n) => ({
+          id: n.id,
+          offline: raftOffline.has(n.id),
+          role: raftOffline.has(n.id) ? "Offline" : n.role,
+          term: n.currentTerm,
+          votedFor: n.votedFor,
+          commitIndex: n.commitIndex,
+          log: n.log,
+          stateMachine: Object.fromEntries(n.stateMachine),
+        })),
+      });
+    }
+
+    if (req.method === "POST" && path === "/api/raft/propose") {
+      const { key, value } = await readJson(req);
+      const leader = raftNodes.find(
+        (n) => !raftOffline.has(n.id) && n.role === "Leader",
+      );
+      if (!leader) {
+        return sendJson(
+          res,
+          {
+            error:
+              "Δεν υπάρχει ενεργός Leader αυτή τη στιγμή (έλλειψη Quorum)!",
+          },
+          400,
+        );
+      }
+      const committed = leader.propose(key, value);
+      return sendJson(res, { ok: true, leaderId: leader.id, committed });
+    }
+
+    if (req.method === "POST" && path === "/api/raft/toggle-node") {
+      const { nodeId } = await readJson(req);
+      if (raftOffline.has(nodeId)) {
+        raftOffline.delete(nodeId);
+        raftNetwork.reconnect(nodeId);
+      } else {
+        raftOffline.add(nodeId);
+        raftNetwork.disconnect(nodeId);
+      }
+      return sendJson(res, { ok: true, offline: Array.from(raftOffline) });
     }
 
     sendJson(res, { error: "Not Found" }, 404);
