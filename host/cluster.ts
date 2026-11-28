@@ -9,118 +9,195 @@ interface RingEntry {
   nodeId: string;
 }
 
+// Κάθε τιμή αποθηκεύεται με timestamp για επίλυση συγκρούσεων (Last-Write-Wins)
+interface VersionedValue {
+  v: string | null; // null = tombstone (διαγραφή)
+  ts: number;
+}
+
 export class ShardedCluster {
   private baseDir: string;
   private virtualNodes: number;
   private nodes = new Map<string, LSMTreeDB>();
+  private deadNodes = new Set<string>(); // Προσομοίωση πεσμένων κόμβων
 
-  // Ο δακτύλιος (Ring): παράλληλοι πίνακες για γρήγορο πέρασμα στο Wasm
+  // Παράμετροι Replication & Quorum (W + R > N για ισχυρή συνέπεια)
+  readonly replicationFactor: number; // N
+  readonly writeQuorum: number; // W
+  readonly readQuorum: number; // R
+  private logicalClock = 0;
+
+  // Ο δακτύλιος (Ring) του Consistent Hashing
   private ringHashes: Uint32Array = new Uint32Array(0);
   private ringNodeIds: string[] = [];
 
-  constructor(baseDir = "cluster-data", virtualNodes = 50) {
+  constructor(
+    baseDir = "cluster-data",
+    virtualNodes = 50,
+    replicationFactor = 3,
+    writeQuorum = 2,
+    readQuorum = 2,
+  ) {
     this.baseDir = baseDir;
-    this.virtualNodes = virtualNodes; // Πόσα virtual nodes ανά φυσικό κόμβο
+    this.virtualNodes = virtualNodes;
+    this.replicationFactor = replicationFactor;
+    this.writeQuorum = writeQuorum;
+    this.readQuorum = readQuorum;
   }
 
-  /**
-   * Προσθέτει έναν νέο κόμβο (shard) στο cluster και ανακατασκευάζει τον δακτύλιο.
-   */
+  /** Προσθέτει έναν κόμβο στο cluster και ανακατασκευάζει τον δακτύλιο */
   async addNode(nodeId: string): Promise<void> {
     if (this.nodes.has(nodeId)) return;
 
     const db = new LSMTreeDB(join(this.baseDir, nodeId), 20);
     await db.init();
     this.nodes.set(nodeId, db);
-
     this.rebuildRing();
   }
 
-  /**
-   * Ξαναχτίζει ταξινομημένο τον δακτύλιο με όλα τα virtual nodes.
-   */
+  /** Προσομοιώνει πτώση κόμβου (Node Crash) */
+  killNode(nodeId: string): void {
+    this.deadNodes.add(nodeId);
+  }
+
+  /** Επαναφέρει έναν πεσμένο κόμβο στο cluster */
+  reviveNode(nodeId: string): void {
+    this.deadNodes.delete(nodeId);
+  }
+
   private rebuildRing(): void {
     const entries: RingEntry[] = [];
-
     for (const nodeId of this.nodes.keys()) {
       for (let i = 0; i < this.virtualNodes; i++) {
-        const vnodeKey = encoder.encode(`${nodeId}#${i}`);
-        const hash = fnv1a32(vnodeKey);
+        const hash = fnv1a32(encoder.encode(`${nodeId}#${i}`));
         entries.push({ hash, nodeId });
       }
     }
-
-    // Ταξινόμηση δεξιόστροφα πάνω στον κύκλο
     entries.sort((a, b) => a.hash - b.hash);
-
     this.ringHashes = new Uint32Array(entries.map((e) => e.hash));
     this.ringNodeIds = entries.map((e) => e.nodeId);
   }
 
   /**
-   * Βρίσκει ποιος κόμβος είναι υπεύθυνος για ένα κλειδί μέσω Wasm (FNV-1a + Binary Search).
+   * Επιστρέφει τους N διαφορετικούς φυσικούς κόμβους (preference list)
+   * δεξιόστροφα στον δακτύλιο για ένα κλειδί.
    */
-  getNodeForKey(key: string): string {
+  getNodesForKey(key: string): string[] {
     if (this.ringHashes.length === 0) {
       throw new Error("Δεν υπάρχουν κόμβοι στο cluster.");
     }
+
+    const targetCount = Math.min(this.replicationFactor, this.nodes.size);
     const keyHash = fnv1a32(encoder.encode(key));
-    const idx = findRingIndex(this.ringHashes, keyHash);
-    return this.ringNodeIds[idx];
-  }
+    const startIdx = findRingIndex(this.ringHashes, keyHash);
 
-  /** Δρομολογεί την εγγραφή στον σωστό κόμβο */
-  async set(key: string, value: string): Promise<string> {
-    const nodeId = this.getNodeForKey(key);
-    await this.nodes.get(nodeId)!.set(key, value);
-    return nodeId;
-  }
+    const selected: string[] = [];
+    const seen = new Set<string>();
 
-  /** Δρομολογεί την ανάγνωση στον σωστό κόμβο */
-  async get(key: string): Promise<string | null> {
-    const nodeId = this.getNodeForKey(key);
-    return this.nodes.get(nodeId)!.get(key);
-  }
-
-  /** Δρομολογεί τη διαγραφή στον σωστό κόμβο */
-  async delete(key: string): Promise<void> {
-    const nodeId = this.getNodeForKey(key);
-    await this.nodes.get(nodeId)!.delete(key);
-  }
-
-  /**
-   * Rebalancing: Μετά την προσθήκη νέου κόμβου, μετακινεί μόνο τα κλειδιά
-   * των οποίων άλλαξε ο υπεύθυνος κόμβος στον δακτύλιο.
-   * Επιστρέφει πόσα κλειδιά μετακινήθηκαν.
-   */
-  async rebalance(): Promise<number> {
-    let movedCount = 0;
-
-    for (const [currentNodeId, db] of this.nodes.entries()) {
-      const allEntries = await db.scan("", "\uffff");
-
-      for (const [key, value] of allEntries) {
-        const targetNodeId = this.getNodeForKey(key);
-        if (targetNodeId !== currentNodeId) {
-          // Μεταφορά στον νέο υπεύθυνο κόμβο και διαγραφή από τον παλιό
-          await this.nodes.get(targetNodeId)!.set(key, value);
-          await db.delete(key);
-          movedCount++;
-        }
+    // Περπατάμε δεξιόστροφα στον δακτύλιο μέχρι να βρούμε N ξεχωριστούς φυσικούς κόμβους
+    for (
+      let i = 0;
+      i < this.ringNodeIds.length && selected.length < targetCount;
+      i++
+    ) {
+      const nodeId = this.ringNodeIds[(startIdx + i) % this.ringNodeIds.length];
+      if (!seen.has(nodeId)) {
+        seen.add(nodeId);
+        selected.push(nodeId);
       }
     }
 
-    return movedCount;
+    return selected;
   }
 
-  /** Επιστρέφει πόσα ενεργά κλειδιά κρατάει κάθε κόμβος (για έλεγχο κατανομής) */
-  async getDistribution(): Promise<Record<string, number>> {
-    const dist: Record<string, number> = {};
-    for (const [nodeId, db] of this.nodes.entries()) {
-      const entries = await db.scan("", "\uffff");
-      dist[nodeId] = entries.length;
+  /**
+   * Quorum Write: Γράφει το κλειδί σε όλους τους ζωντανούς replicas από τους N.
+   * Επιτυγχάνει μόνο αν απαντήσουν τουλάχιστον W κόμβοι.
+   */
+  async set(key: string, value: string): Promise<string[]> {
+    return this.writeQuorumValue(key, value);
+  }
+
+  /** Quorum Delete: Γράφει Tombstone (v: null) με νέο timestamp */
+  async delete(key: string): Promise<string[]> {
+    return this.writeQuorumValue(key, null);
+  }
+
+  private async writeQuorumValue(
+    key: string,
+    value: string | null,
+  ): Promise<string[]> {
+    const replicas = this.getNodesForKey(key);
+    const payload: VersionedValue = { v: value, ts: ++this.logicalClock };
+    const serialized = JSON.stringify(payload);
+
+    const ackedNodes: string[] = [];
+
+    for (const nodeId of replicas) {
+      if (this.deadNodes.has(nodeId)) continue; // Ο κόμβος είναι πεσμένος
+      await this.nodes.get(nodeId)!.set(key, serialized);
+      ackedNodes.push(nodeId);
     }
-    return dist;
+
+    if (ackedNodes.length < this.writeQuorum) {
+      throw new Error(
+        `❌ Αποτυχία Write Quorum για "${key}": απάντησαν ${ackedNodes.length}/${this.writeQuorum} κόμβοι.`,
+      );
+    }
+
+    return ackedNodes;
+  }
+
+  /**
+   * Quorum Read + Read Repair:
+   * Διαβάζει από τους ζωντανούς replicas, απαιτεί τουλάχιστον R απαντήσεις,
+   * επιλέγει την τιμή με το μεγαλύτερο timestamp και επιδιορθώνει τυχόν παλιούς κόμβους.
+   */
+  async get(key: string): Promise<string | null> {
+    const replicas = this.getNodesForKey(key);
+    const responses: Array<{ nodeId: string; data: VersionedValue | null }> =
+      [];
+
+    for (const nodeId of replicas) {
+      if (this.deadNodes.has(nodeId)) continue;
+      const raw = await this.nodes.get(nodeId)!.get(key);
+      const data: VersionedValue | null = raw ? JSON.parse(raw) : null;
+      responses.push({ nodeId, data });
+    }
+
+    if (responses.length < this.readQuorum) {
+      throw new Error(
+        `❌ Αποτυχία Read Quorum για "${key}": απάντησαν ${responses.length}/${this.readQuorum} κόμβοι.`,
+      );
+    }
+
+    // Βρίσκουμε τη νεότερη έκδοση (μεγαλύτερο timestamp)
+    let latest: VersionedValue | null = null;
+    for (const res of responses) {
+      if (res.data && (!latest || res.data.ts > latest.ts)) {
+        latest = res.data;
+      }
+    }
+
+    if (!latest) return null;
+
+    // Read Repair: ενημερώνουμε όσους ζωντανούς replicas είχαν παλιότερη έκδοση (ή null)
+    const latestSerialized = JSON.stringify(latest);
+    for (const res of responses) {
+      if (!res.data || res.data.ts < latest.ts) {
+        await this.nodes.get(res.nodeId)!.set(key, latestSerialized);
+      }
+    }
+
+    return latest.v;
+  }
+
+  /** Βοηθητική για το test: διαβάζει απευθείας από έναν συγκεκριμένο κόμβο (χωρίς quorum) */
+  async getRawFromNode(nodeId: string, key: string): Promise<string | null> {
+    const raw = await this.nodes.get(nodeId)!.get(key);
+    if (!raw) return null;
+    const parsed: VersionedValue = JSON.parse(raw);
+    return parsed.v;
   }
 
   async close(): Promise<void> {

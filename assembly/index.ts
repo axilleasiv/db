@@ -8,3 +8,4 @@ export {
 
 export { bloomAdd, bloomMayContain } from "./storage/bloom";
 export { fnv1a32, findRingIndex } from "./distributed/ring";
+export { cosineSimilarity, batchCosineSimilarity } from "./vector/cosine";
