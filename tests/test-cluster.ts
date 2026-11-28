@@ -14,7 +14,8 @@ async function runTests() {
   // ------------------------------------------------------------------
   // 1. Δημιουργία Cluster 3 κόμβων & κατανομή 100 κλειδιών
   // ------------------------------------------------------------------
-  const cluster = new ShardedCluster(TEST_DIR, 50);
+  // const cluster = new ShardedCluster(TEST_DIR, 50);
+  const cluster = new ShardedCluster(TEST_DIR, 50, 1, 1, 1); // N=1, W=1, R=1
   await cluster.addNode("node-1");
   await cluster.addNode("node-2");
   await cluster.addNode("node-3");

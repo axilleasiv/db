@@ -9,3 +9,9 @@ export {
 export { bloomAdd, bloomMayContain } from "./storage/bloom";
 export { fnv1a32, findRingIndex } from "./distributed/ring";
 export { cosineSimilarity, batchCosineSimilarity } from "./vector/cosine";
+export {
+  computeScale,
+  quantizeInt8,
+  dequantizeInt8,
+  batchCosineSimilarityInt8,
+} from "./vector/quantization";

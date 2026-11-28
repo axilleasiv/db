@@ -7,7 +7,7 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "npm run build:wasm && node tests/run-all.ts",
     "start": "node host/index.ts",
     "start:tsx": "tsx host/index.ts",
     "build:wasm": "asc assembly/index.ts --config asconfig.json --target release",

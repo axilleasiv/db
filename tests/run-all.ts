@@ -1,0 +1,64 @@
+import { spawnSync } from "node:child_process";
+import { rm } from "node:fs/promises";
+
+const TESTS = [
+  "tests/test-bitcask.ts",
+  "tests/test-lsm.ts",
+  "tests/test-tx.ts",
+  "tests/test-quorum.ts",
+  "tests/test-cluster.ts",
+  "tests/test-raft.ts",
+  "tests/test-vector.ts",
+  "tests/test-quantization.ts",
+];
+
+// Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
+const TEMP_DIRS = [
+  "bitcask-test-data",
+  "lsm-test-data",
+  "tx-test-data",
+  "cluster-test-data",
+  "quorum-test-data",
+  "vector-test-data",
+];
+
+async function runAll() {
+  console.log("🧪 Εκτέλεση όλων των test suites...\n");
+  const startAll = performance.now();
+  let failed = 0;
+
+  for (const file of TESTS) {
+    const start = performance.now();
+    console.log(`▶ ${file}`);
+
+    const res = spawnSync(process.execPath, [file], { stdio: "inherit" });
+    const ms = (performance.now() - start).toFixed(0);
+
+    if (res.status !== 0) {
+      console.error(`❌ Απέτυχε: ${file} (${ms}ms)\n`);
+      failed++;
+    } else {
+      console.log(`✔ Ολοκληρώθηκε: ${file} (${ms}ms)\n`);
+    }
+  }
+
+  // Καθαρισμός προσωρινών φακέλων
+  await Promise.all(
+    TEMP_DIRS.map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+
+  const totalMs = (performance.now() - startAll).toFixed(0);
+  console.log("─".repeat(50));
+  if (failed > 0) {
+    console.error(
+      `❌ Απέτυχαν ${failed}/${TESTS.length} suites (${totalMs}ms)`,
+    );
+    process.exit(1);
+  } else {
+    console.log(
+      `🎉 Πέρασαν όλα τα ${TESTS.length}/${TESTS.length} suites σε ${totalMs}ms!`,
+    );
+  }
+}
+
+runAll();

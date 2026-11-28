@@ -200,6 +200,54 @@ export class ShardedCluster {
     return parsed.v;
   }
 
+  /**
+   * Rebalancing: Μετακινεί κλειδιά στους νέους υπεύθυνους κόμβους (replicas)
+   * μετά την προσθήκη κόμβου και τα διαγράφει από όσους δεν είναι πλέον υπεύθυνοι.
+   */
+  async rebalance(): Promise<number> {
+    let movedCount = 0;
+
+    for (const [currentNodeId, db] of this.nodes.entries()) {
+      const allEntries = await db.scan("", "\uffff");
+
+      for (const [key, rawValue] of allEntries) {
+        const targetNodes = this.getNodesForKey(key);
+
+        // Αντιγραφή σε όποιον νέο υπεύθυνο κόμβο δεν έχει ακόμα το κλειδί
+        for (const targetId of targetNodes) {
+          if (targetId === currentNodeId) continue;
+          const targetDb = this.nodes.get(targetId)!;
+          if ((await targetDb.get(key)) === null) {
+            await targetDb.set(key, rawValue);
+          }
+        }
+
+        // Αν ο τρέχων κόμβος δεν ανήκει πλέον στους N υπεύθυνους, το διαγράφουμε
+        if (!targetNodes.includes(currentNodeId)) {
+          await db.delete(key);
+          movedCount++;
+        }
+      }
+    }
+
+    return movedCount;
+  }
+
+  /** Επιστρέφει πόσα ενεργά (μη-διαγραμμένα) κλειδιά κρατάει κάθε κόμβος */
+  async getDistribution(): Promise<Record<string, number>> {
+    const dist: Record<string, number> = {};
+    for (const [nodeId, db] of this.nodes.entries()) {
+      const entries = await db.scan("", "\uffff");
+      let activeCount = 0;
+      for (const [, raw] of entries) {
+        const parsed: VersionedValue = JSON.parse(raw);
+        if (parsed.v !== null) activeCount++;
+      }
+      dist[nodeId] = activeCount;
+    }
+    return dist;
+  }
+
   async close(): Promise<void> {
     for (const db of this.nodes.values()) {
       await db.close();
