@@ -74,6 +74,11 @@ export function batchCosineSimilarity(
 // Zero-Copy + Wasm SIMD (v128 / f32x4) Engine
 // =====================================================================
 
+// Οι global αναφορές κρατούν τα buffers ζωντανά στη μνήμη (GC roots) χωρίς __pin
+let matrixBuf: ArrayBuffer = new ArrayBuffer(0);
+let queryBuf: ArrayBuffer = new ArrayBuffer(0);
+let scoresBuf: ArrayBuffer = new ArrayBuffer(0);
+
 // Μόνιμοι buffers στη linear memory του Wasm (καρφιτσωμένοι με __pin)
 let pinnedMatrixPtr: usize = 0;
 let pinnedQueryPtr: usize = 0;
@@ -86,23 +91,19 @@ let pinnedScoresPtr: usize = 0;
  * - scores: count * 4 bytes
  * Επιστρέφει τους pointers (byte offsets) ώστε ο JS host να φτιάξει Float32Array views.
  */
-export function initSimdBuffers(count: i32, dim: i32): StaticArray<usize> {
-  if (pinnedMatrixPtr != 0) __unpin(pinnedMatrixPtr);
-  if (pinnedQueryPtr != 0) __unpin(pinnedQueryPtr);
-  if (pinnedScoresPtr != 0) __unpin(pinnedScoresPtr);
+export function initSimdBuffers(count: i32, dim: i32): Uint32Array {
+  matrixBuf = new ArrayBuffer(count * dim * 4);
+  queryBuf = new ArrayBuffer(dim * 4);
+  scoresBuf = new ArrayBuffer(count * 4);
 
-  const matrixBuf = new ArrayBuffer(count * dim * 4);
-  const queryBuf = new ArrayBuffer(dim * 4);
-  const scoresBuf = new ArrayBuffer(count * 4);
+  pinnedMatrixPtr = changetype<usize>(matrixBuf);
+  pinnedQueryPtr = changetype<usize>(queryBuf);
+  pinnedScoresPtr = changetype<usize>(scoresBuf);
 
-  pinnedMatrixPtr = __pin(changetype<usize>(matrixBuf));
-  pinnedQueryPtr = __pin(changetype<usize>(queryBuf));
-  pinnedScoresPtr = __pin(changetype<usize>(scoresBuf));
-
-  const ptrs = new StaticArray<usize>(3);
-  ptrs[0] = pinnedMatrixPtr;
-  ptrs[1] = pinnedQueryPtr;
-  ptrs[2] = pinnedScoresPtr;
+  const ptrs = new Uint32Array(3);
+  ptrs[0] = pinnedMatrixPtr as u32;
+  ptrs[1] = pinnedQueryPtr as u32;
+  ptrs[2] = pinnedScoresPtr as u32;
   return ptrs;
 }
 
