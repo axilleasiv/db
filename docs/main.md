@@ -343,8 +343,6 @@ _(όπου $k = 60$ είναι η κλασική σταθερά εξομάλυν
 
 =============================================
 
-- Φτιάξε έναν μικρό SQL parser (SELECT ... FROM ... JOIN ... WHERE ... LIMIT) που μετατρέπει ένα string SQL ερωτήματος αυτόματα σε Volcano Plan και το περνάει από τον QueryOptimizer.
-
 - Πρόσθεσε Hybrid Search or **Wasm Hybrid Search** στο Tab 3 του Web Dashboard
 -
 

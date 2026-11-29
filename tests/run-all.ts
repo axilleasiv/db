@@ -16,6 +16,8 @@ const TESTS = [
   "tests/test-bptree.ts",
   "tests/test-hybrid.ts",
   "tests/test-wasm-hybrid.ts",
+  "tests/test-optimizer.ts",
+  "tests/test-query.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -27,6 +29,8 @@ const TEMP_DIRS = [
   "quorum-test-data",
   "vector-test-data",
   "hybrid-test-data",
+  "optimizer-test-data",
+  "query-test-data",
 ];
 
 async function runAll() {

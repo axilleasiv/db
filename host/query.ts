@@ -41,17 +41,18 @@ export interface KeyValueStoreAdapter {
 export class PrefixScan implements PlanNode {
   readonly name: string;
   readonly children: PlanNode[] = [];
-  private store: KeyValueStoreAdapter;
-  private prefix: string;
+  readonly tableName: string;
+  readonly store: KeyValueStoreAdapter;
+  readonly prefix: string;
 
   constructor(tableName: string, store: KeyValueStoreAdapter, prefix: string) {
-    this.name = `PrefixScan(${tableName} [${prefix}*])`;
+    this.tableName = tableName;
     this.store = store;
     this.prefix = prefix;
+    this.name = `PrefixScan(${tableName} [${prefix}*])`;
   }
 
   async *execute(stats: QueryStats): AsyncGenerator<Row> {
-    // Ανάκτηση εύρους [prefix, prefix + \uffff]
     const entries = await this.store.scan(this.prefix, `${this.prefix}\uffff`);
     for (const [rawKey, rawVal] of entries) {
       stats.rowsScanned++;
@@ -122,16 +123,22 @@ export class MemoryScan implements PlanNode {
 export class Filter implements PlanNode {
   readonly name: string;
   readonly children: PlanNode[];
-  private predicate: (row: Row) => boolean;
+  readonly description: string;
+  readonly predicate: (row: Row) => boolean;
+  /** Προαιρετικό hint ισότητας primary key (π.χ. "users:1") για Index Selection */
+  readonly exactKeyMatch?: string;
 
   constructor(
     child: PlanNode,
     description: string,
     predicate: (row: Row) => boolean,
+    exactKeyMatch?: string,
   ) {
+    this.description = description;
     this.name = `Filter(${description})`;
     this.children = [child];
     this.predicate = predicate;
+    this.exactKeyMatch = exactKeyMatch;
   }
 
   async *execute(stats: QueryStats): AsyncGenerator<Row> {
@@ -207,9 +214,9 @@ export class Limit implements PlanNode {
 export class HashJoin implements PlanNode {
   readonly name: string;
   readonly children: PlanNode[];
-  private buildKey: string;
-  private probeKey: string;
-  private mergeFn: (buildRow: Row, probeRow: Row) => Row;
+  readonly buildKey: string;
+  readonly probeKey: string;
+  readonly mergeFn: (buildRow: Row, probeRow: Row) => Row;
 
   constructor(
     buildSide: PlanNode,
@@ -328,5 +335,166 @@ export class QueryExecutor {
       stats,
       ms: Number((performance.now() - t0).toFixed(3)),
     };
+  }
+}
+
+// =====================================================================
+// 5. Rule-Based & Cost-Based Query Optimizer
+// =====================================================================
+
+export interface TableCatalog {
+  /** Εκτιμώμενο πλήθος εγγραφών ανά πίνακα (π.χ. { users: 50, orders: 50000 }) */
+  rowCounts: Record<string, number>;
+}
+
+export interface OptimizationStep {
+  rule: string;
+  detail: string;
+}
+
+export class QueryOptimizer {
+  /**
+   * Βελτιστοποιεί ένα λογικό πλάνο εκτέλεσης (bottom-up tree rewrite) εφαρμόζοντας:
+   * - Rule 1 (Index Selection): Filter(_key == X) + PrefixScan -> IndexPointLookup
+   * - Rule 2 (Cost-Based Join Reordering): Μικρότερος πίνακας στο Build Side του HashJoin
+   */
+  static optimize(
+    plan: PlanNode,
+    catalog: TableCatalog = { rowCounts: {} },
+  ): { optimizedPlan: PlanNode; appliedRules: OptimizationStep[] } {
+    const appliedRules: OptimizationStep[] = [];
+    const optimizedPlan = QueryOptimizer.rewriteNode(
+      plan,
+      catalog,
+      appliedRules,
+    );
+    return { optimizedPlan, appliedRules };
+  }
+
+  /** Εκτιμά το κόστος (σε γραμμές) ενός υποδέντρου με βάση το TableCatalog */
+  static estimateRows(node: PlanNode, catalog: TableCatalog): number {
+    if (node instanceof IndexPointLookup) {
+      return 1;
+    }
+    if (node instanceof PrefixScan) {
+      return catalog.rowCounts[node.tableName] ?? 1_000;
+    }
+    if (node instanceof Filter) {
+      // Αν έχει exactKeyMatch, εκτιμά 1 γραμμή, αλλιώς ~20% επιλεκτικότητα (selectivity = 0.2)
+      if (node.exactKeyMatch) return 1;
+      return Math.max(
+        1,
+        Math.round(
+          QueryOptimizer.estimateRows(node.children[0], catalog) * 0.2,
+        ),
+      );
+    }
+    if (node instanceof Limit) {
+      return Math.min(
+        (node as any).limit ?? 10,
+        QueryOptimizer.estimateRows(node.children[0], catalog),
+      );
+    }
+    if (node instanceof Project) {
+      return QueryOptimizer.estimateRows(node.children[0], catalog);
+    }
+    if (node instanceof HashJoin) {
+      const left = QueryOptimizer.estimateRows(node.children[0], catalog);
+      const right = QueryOptimizer.estimateRows(node.children[1], catalog);
+      return Math.max(1, Math.round(left * right * 0.05));
+    }
+    return 1_000;
+  }
+
+  private static rewriteNode(
+    node: PlanNode,
+    catalog: TableCatalog,
+    appliedRules: OptimizationStep[],
+  ): PlanNode {
+    // 1. Αναδρομική βελτιστοποίηση όλων των παιδιών πρώτα (Bottom-Up)
+    const optimizedChildren = node.children.map((c) =>
+      QueryOptimizer.rewriteNode(c, catalog, appliedRules),
+    );
+
+    // -----------------------------------------------------------------
+    // ΚΑΝΟΝΑΣ 1 (Rule-Based): Index Access Path Selection
+    // Filter(exactKeyMatch) πάνω από PrefixScan -> IndexPointLookup
+    // -----------------------------------------------------------------
+    if (node instanceof Filter) {
+      const child = optimizedChildren[0];
+      if (node.exactKeyMatch && child instanceof PrefixScan) {
+        if (node.exactKeyMatch.startsWith(child.prefix)) {
+          appliedRules.push({
+            rule: "IndexSelectionRule",
+            detail: `Αντικατάσταση PrefixScan(${child.tableName}) + Filter(${node.description}) -> IndexPointLookup(${node.exactKeyMatch})`,
+          });
+          return new IndexPointLookup(
+            child.tableName,
+            child.store,
+            node.exactKeyMatch,
+          );
+        }
+      }
+      return new Filter(
+        child,
+        node.description,
+        node.predicate,
+        node.exactKeyMatch,
+      );
+    }
+
+    // -----------------------------------------------------------------
+    // ΚΑΝΟΝΑΣ 2 (Cost-Based): HashJoin Build/Probe Side Reordering
+    // Το Hash Table χτίζεται ΠΑΝΤΑ πάνω στην πλευρά με τις λιγότερες εκτιμώμενες γραμμές
+    // -----------------------------------------------------------------
+    if (node instanceof HashJoin) {
+      const [buildCandidate, probeCandidate] = optimizedChildren;
+      const buildCost = QueryOptimizer.estimateRows(buildCandidate, catalog);
+      const probeCost = QueryOptimizer.estimateRows(probeCandidate, catalog);
+
+      if (buildCost > probeCost) {
+        appliedRules.push({
+          rule: "CostBasedJoinSwap",
+          detail: `Αντιστροφή HashJoin: Build Side (${probeCandidate.name}, ~${probeCost} rows) < Probe Side (${buildCandidate.name}, ~${buildCost} rows)`,
+        });
+        // Προσοχή: αντιστρέφουμε και τα join keys + ορίσματα της mergeFn(newBuild, newProbe)
+        return new HashJoin(
+          probeCandidate,
+          buildCandidate,
+          node.probeKey,
+          node.buildKey,
+          (newBuildRow, newProbeRow) => node.mergeFn(newProbeRow, newBuildRow),
+        );
+      }
+
+      return new HashJoin(
+        buildCandidate,
+        probeCandidate,
+        node.buildKey,
+        node.probeKey,
+        node.mergeFn,
+      );
+    }
+
+    // Διατήρηση των υπόλοιπων streaming κόμβων με τα νέα optimized children
+    if (node instanceof Project) {
+      return new Project(
+        optimizedChildren[0],
+        (node as any).columnsDesc ?? "...",
+        (node as any).mapper,
+      );
+    }
+    if (node instanceof Limit) {
+      return new Limit(optimizedChildren[0], (node as any).limit);
+    }
+    if (node instanceof HashAggregate) {
+      return new HashAggregate(
+        optimizedChildren[0],
+        (node as any).groupKey,
+        (node as any).sumField,
+      );
+    }
+
+    return node;
   }
 }
