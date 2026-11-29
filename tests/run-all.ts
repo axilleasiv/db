@@ -22,6 +22,8 @@ const TESTS = [
   "tests/test-vectorized-query.ts",
   "tests/test-2pc.ts",
   "tests/test-recovery.ts",
+  "tests/test-vector-clock.ts",
+  "tests/test-crdt.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος

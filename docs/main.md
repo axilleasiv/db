@@ -457,9 +457,60 @@ export function vecSumSelectedF64(
 
 ---
 
+Τα **Vector Clocks** λύνουν το βασικό πρόβλημα των leaderless κατανεμημένων βάσεων (Amazon Dynamo, Riak): **πώς ξέρεις αν μια εγγραφή είναι νεότερη από μια άλλη, χωρίς να εμπιστεύεσαι τα ρολόγια των servers** (που πάντα έχουν clock skew).
+
+Κάθε τιμή συνοδεύεται από ένα map `{ nodeId -> counter }`. Όταν συγκρίνεις δύο ρολόγια $A$ και $B$, υπάρχουν 4 πιθανά αποτελέσματα:
+
+- **`BEFORE` ($A \prec B$):** Όλοι οι μετρητές του $A$ είναι $\le$ του $B$ (και τουλάχιστον ένας αυστηρά μικρότερος). Το $B$ διαδέχτηκε το $A$, άρα το $A$ διαγράφεται.
+- **`AFTER` ($A \succ B$):** Το $A$ είναι νεότερο από το $B$.
+- **`EQUAL` ($A = B$):** Ακριβώς η ίδια έκδοση.
+- **`CONCURRENT` ($A \parallel B$):** Ο ένας κόμβος έχει μεγαλύτερο μετρητή σε κάποιο `nodeId` και ο άλλος σε κάποιο άλλο. **Υπάρχει conflict!** Η βάση κρατάει και τις δύο εκδόσεις (**siblings**) μέχρι ο client να τις συγχωνεύσει (π.χ. ένωση 2 καλαθιών αγορών) και να γράψει πίσω τη νέα έκδοση με το **merged clock**.
+
+---
+
+Ενώ τα **Vector Clocks** εντοπίζουν τα conflicts και αφήνουν τον client να λύσει τα _siblings_ με το χέρι, τα **CRDTs (Conflict-free Replicated Data Types)** εγγυώνται **Strong Eventual Consistency** αυτόματα.
+
+Κάθε CRDT ορίζει μια πράξη **`merge(other)`** που ικανοποιεί 3 μαθηματικές ιδιότητες (Join-Semilattice):
+
+- **Αντιμεταθετική (Commutative):** `merge(A, B) === merge(B, A)` (δεν έχει σημασία η σειρά άφιξης των μηνυμάτων).
+- **Προσεταιριστική (Associative):** `merge(A, merge(B, C)) === merge(merge(A, B), C)`.
+- **Αυτοδύναμη (Idempotent):** `merge(A, A) === A` (διπλά πακέτα δικτύου δεν αλλοιώνουν το αποτέλεσμα).
+
+Εδώ υλοποιούμε τα δύο πιο χρήσιμα State-based CRDTs:
+
+1. **`PNCounter` (Positive-Negative Counter):** Συνδυάζει δύο Grow-Only Counters (`P` για αυξήσεις, `N` για μειώσεις) ανά κόμβο. Η τιμή είναι $\sum P - \sum N$ και το `merge` κρατά το `Math.max()` ανά κόμβο.
+2. **`ORSet` (Observed-Remove Set):** Ιδανικό για **Shopping Cart**. Κάθε `add(item)` παίρνει ένα μοναδικό tag (`nodeId:seq`). Το `remove(item)` βάζει στα tombstones **μόνο τα tags που έχει ήδη δει** ο κόμβος. Έτσι, σε ταυτόχρονο `add` και `remove` κατά τη διάρκεια partition, κερδίζει το `add` (**Add-Wins semantics**), χωρίς να εξαφανίζεται το προϊόν του χρήστη!
+
+---
+
 ---
 
 =============================================
+
+Έχετε ήδη καλύψει σχεδόν όλο το φάσμα μιας σύγχρονης βάσης δεδομένων (Storage Engines, Distributed Consensus, Transactions/Recovery, Vector/Hybrid Search, SQL Compiler & Vectorized Execution).
+
+Αν θέλεις να πας το project ένα βήμα πιο πέρα, υπάρχουν **4 πολύ δυνατές προσθήκες** που ταιριάζουν ιδανικά στην υβριδική αρχιτεκτονική **Wasm + TypeScript**:
+
+### 1. Columnar Compression στο Wasm (RLE, Delta & Bit-Packing)
+
+- **Τι είναι:** Ο λόγος που συστήματα όπως η DuckDB, η ClickHouse και το Apache Parquet συμπιέζουν gigabytes δεδομένων σε λίγα megabytes και διαβάζουν πιο γρήγορα από τον δίσκο.
+- **Τι χτίζουμε:** Αλγόριθμους **Delta Encoding** (για timestamps/IDs), **Run-Length Encoding (RLE)** (για επαναλαμβανόμενες τιμές π.χ. `cityId`) και **Bit-Packing** σε AssemblyScript/Wasm, με benchmark συμπίεσης και ταχύτητας αποσυμπίεσης.
+
+### 2. Πραγματικό Network Wire Protocol (TCP / Redis RESP)
+
+- **Τι είναι:** Μέχρι τώρα η βάση μιλάει μόνο μέσω Node.js API ή HTTP JSON. Οι πραγματικές βάσεις χρησιμοποιούν δυαδικά ή ελαφριά TCP πρωτόκολλα.
+- **Τι χτίζουμε:** Έναν TCP server (`node:net`) που υλοποιεί το πρωτόκολλο **RESP** (του Redis) πάνω από το `LSMTreeDB` / `WasmBPlusTree`, ώστε να μπορείς να συνδεθείς στη βάση σου απευθείας από το terminal με **`redis-cli`** (`SET`, `GET`, `SCAN`, `DEL`)!
+
+### 3. Time-Series Storage Engine (Gorilla Compression στο Wasm)
+
+- **Τι είναι:** Εξειδικευμένη μηχανή για metrics, sensors και οικονομικά δεδομένα (όπως InfluxDB / TimescaleDB).
+- **Τι χτίζουμε:** **Delta-of-Delta** συμπίεση για timestamps και **XOR Float64** συμπίεση (αλγόριθμος Gorilla της Meta) στο Wasm, μαζί με γρήγορα time-window aggregations (π.χ. μέσος όρος ανά λεπτό).
+
+### 4. Deadlock Detection (Wait-For Graph) & 2PL Locking
+
+- **Τι είναι:** Στο 2PC είδαμε lock conflicts με άμεσο abort. Στις κλασικές SQL βάσεις (PostgreSQL, MySQL), οι συναλλαγές περιμένουν η μία την άλλη (Two-Phase Locking) και ένας **Deadlock Detector** ψάχνει για κύκλους στον γράφο αναμονής (_Wait-For Graph_) ώστε να «σκοτώσει» τη νεότερη συναλλαγή.
+
+---
 
 Write-Ahead Log (WAL) Recovery & Crash Simulation
 Τι λύνει: Τι συμβαίνει αν κοπεί το ρεύμα (process.exit(1)) ενώ υπάρχουν Dirty σελίδες στη RAM του Wasm B+ Tree ή uncompacted εγγραφές στο MemTable;
