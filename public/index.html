@@ -159,7 +159,7 @@
         2. LSM-Tree & SSTables
       </button>
       <button class="tab" onclick="switchTab('vector')">
-        3. Vector Search (Wasm)
+        3. Hybrid Search (Wasm BM25 + SIMD)
       </button>
       <button class="tab" onclick="switchTab('raft')">
         4. Raft Consensus (Live)
@@ -231,76 +231,131 @@
     </div>
 
     <!-- TAB 3: VECTOR SEARCH -->
-    <div id="tab-vector" class="panel">
+    <!-- TAB 3: HYBRID SEARCH (WASM BM25 + SIMD VECTOR + RRF) -->
+    <div id="tab-vector" class="panel" style="grid-template-columns: 380px 1fr">
       <div class="card">
-        <h2>Query Embedding (4D Sliders)</h2>
+        <h2>Hybrid Query (BM25 + 4D SIMD Vector)</h2>
+
+        <div style="margin-bottom: 12px">
+          <label
+            style="
+              font-size: 0.82rem;
+              color: var(--muted);
+              display: block;
+              margin-bottom: 4px;
+            "
+          >
+            🔍 Λέξεις-κλειδιά (Wasm BM25 Inverted Index):
+          </label>
+          <input
+            id="vQueryText"
+            style="width: 100%"
+            placeholder="π.χ. ERR_WAL_CRC32 ή compaction"
+            value="ERR_WAL_CRC32"
+            oninput="runVectorSearch()"
+          />
+        </div>
+
+        <p style="font-size: 0.82rem; color: var(--muted); margin-bottom: 6px">
+          🧭 Εννοιολογικό Διάνυσμα (Wasm SIMD Cosine):
+        </p>
         <div class="slider-row">
-          <span>🌿 Φύση</span
+          <span>Storage</span
           ><input
             type="range"
-            id="v0"
+            id="q0"
             min="0"
             max="1"
             step="0.05"
-            value="0.1"
+            value="0.90"
             oninput="runVectorSearch()"
-          /><span id="v0v">0.1</span>
+          /><b id="qv0">0.90</b>
         </div>
         <div class="slider-row">
-          <span>💻 Τεχνολογία</span
+          <span>Consensus</span
           ><input
             type="range"
-            id="v1"
+            id="q1"
             min="0"
             max="1"
             step="0.05"
-            value="0.9"
+            value="0.10"
             oninput="runVectorSearch()"
-          /><span id="v1v">0.9</span>
+          /><b id="qv1">0.10</b>
         </div>
         <div class="slider-row">
-          <span>🍲 Φαγητό</span
+          <span>Security</span
           ><input
             type="range"
-            id="v2"
+            id="q2"
             min="0"
             max="1"
             step="0.05"
-            value="0.1"
+            value="0.10"
             oninput="runVectorSearch()"
-          /><span id="v2v">0.1</span>
+          /><b id="qv2">0.10</b>
         </div>
         <div class="slider-row">
-          <span>🐾 Ζώα</span
+          <span>UI / Web</span
           ><input
             type="range"
-            id="v3"
+            id="q3"
             min="0"
             max="1"
             step="0.05"
-            value="0.0"
+            value="0.00"
             oninput="runVectorSearch()"
-          /><span id="v3v">0.0</span>
+          /><b id="qv3">0.00</b>
         </div>
+
         <hr style="border-color: var(--border); margin: 16px 0" />
-        <h2>Προσθήκη Νέου Document</h2>
+        <h2>Προσθήκη Εγγράφου στο Hybrid Index</h2>
         <div class="row">
-          <input id="docId" placeholder="ID (π.χ. doc:new)" />
-          <input id="docTitle" placeholder="Τίτλος" />
-          <button onclick="vectorUpsert()">
-            Upsert με τα τρέχοντα Sliders
-          </button>
+          <input id="vId" placeholder="ID (π.χ. doc:5)" style="width: 100px" />
+          <input id="vTitle" placeholder="Τίτλος" style="flex: 1" />
+        </div>
+        <div class="row">
+          <input
+            id="vText"
+            placeholder="Κείμενο εγγράφου για BM25 indexing..."
+            style="width: 100%"
+          />
+        </div>
+        <div class="row">
+          <input
+            id="vVec"
+            placeholder="4D Vector π.χ. 0.2, 0.8, 0.5, 0.0"
+            style="flex: 1"
+          />
+          <button onclick="addVector()">Upsert</button>
         </div>
       </div>
+
       <div class="card">
         <h2>
-          Top-K Αποτελέσματα
+          Αποτελέσματα Reciprocal Rank Fusion (RRF)
           <span
-            id="vTime"
-            style="font-size: 0.8rem; color: var(--muted)"
+            id="vecTime"
+            style="font-size: 0.85rem; color: var(--accent)"
           ></span>
         </h2>
-        <div id="vectorResults"></div>
+        <p style="font-size: 0.82rem; color: var(--muted); margin-top: 0">
+          Το RRF συγχωνεύει τη βαθμολογία <b>BM25</b> (ακριβές ταίριασμα όρων)
+          και το <b>SIMD Cosine</b> (εννοιολογική εγγύτητα) απευθείας στη μνήμη
+          του Wasm.
+        </p>
+        <table style="margin-top: 10px">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Έγγραφο & Περιεχόμενο</th>
+              <th>RRF Score</th>
+              <th>BM25 (Text)</th>
+              <th>Cosine (SIMD)</th>
+            </tr>
+          </thead>
+          <tbody id="vecBody"></tbody>
+        </table>
       </div>
     </div>
 
@@ -799,34 +854,67 @@
         });
       }
 
+      // ---------------- HYBRID SEARCH (WASM BM25 + SIMD + RRF) ----------------
       async function runVectorSearch() {
-        const query = getSliders();
+        const queryText = document.getElementById("vQueryText").value;
+        const q = [0, 1, 2, 3].map((i) => {
+          const val = parseFloat(document.getElementById("q" + i).value);
+          document.getElementById("qv" + i).textContent = val.toFixed(2);
+          return val;
+        });
+
         const data = await (
           await fetch("/api/vector/search", {
             method: "POST",
-            body: JSON.stringify({ query, topK: 6 }),
+            body: JSON.stringify({ queryText, query: q, topK: 5, rrfK: 60 }),
           })
         ).json();
-        document.getElementById("vTime").textContent = `(Wasm: ${data.ms} ms)`;
-        document.getElementById("vectorResults").innerHTML = data.results
-          .map((r) => {
-            const pct = Math.max(0, Math.min(100, r.score * 100)).toFixed(1);
-            return `<div style="margin-bottom:12px;">
-          <div style="display:flex; justify-content:space-between;"><b>${r.metadata?.title ?? r.id}</b><span>${r.score.toFixed(4)}</span></div>
-          <div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div>
-        </div>`;
+
+        document.getElementById("vecTime").textContent =
+          `— Wasm Hybrid Search σε ${data.elapsedMs} ms`;
+        document.getElementById("vecBody").innerHTML = data.results
+          .map((r, idx) => {
+            const bm25Badge =
+              r.bm25Score > 0
+                ? `<span class="pill" style="background:#065f46; color:#34d399;">${r.bm25Score.toFixed(3)}</span>`
+                : `<span style="color:var(--muted); font-size:0.8rem;">0.000</span>`;
+            const vecBadge = `<span class="pill" style="background:#1e3a8a; color:#93c5fd;">${(r.vectorScore * 100).toFixed(1)}%</span>`;
+
+            return `<tr>
+                  <td><b>${idx + 1}</b></td>
+                  <td>
+                    <div><code>${r.id}</code> — <b>${r.metadata?.title ?? ""}</b></div>
+                    <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">${r.text ?? ""}</div>
+                  </td>
+                  <td><b style="color:var(--accent);">${r.rrfScore.toFixed(5)}</b></td>
+                  <td>${bm25Badge}</td>
+                  <td>${vecBadge}</td>
+                </tr>`;
           })
           .join("");
       }
 
-      async function vectorUpsert() {
-        const id = document.getElementById("docId").value;
-        const title = document.getElementById("docTitle").value;
-        if (!id) return;
+      async function addVector() {
+        const id = document.getElementById("vId").value.trim();
+        const title = document.getElementById("vTitle").value.trim();
+        const text = document.getElementById("vText").value.trim();
+        const vector = document
+          .getElementById("vVec")
+          .value.split(",")
+          .map((x) => parseFloat(x.trim()));
+
+        if (!id || vector.length !== 4 || vector.some(isNaN)) {
+          return alert("Δώσε έγκυρο ID και 4 αριθμούς χωρισμένους με κόμμα!");
+        }
+
         await fetch("/api/vector/upsert", {
           method: "POST",
-          body: JSON.stringify({ id, title, vector: getSliders() }),
+          body: JSON.stringify({ id, title, text, vector }),
         });
+
+        document.getElementById("vId").value = "";
+        document.getElementById("vTitle").value = "";
+        document.getElementById("vText").value = "";
         runVectorSearch();
       }
 

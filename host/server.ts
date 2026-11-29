@@ -12,8 +12,15 @@
 // * Στο ** Tab 1 **, πάτα`Kill` σε έναν κόμβο και κάνε`Quorum SET`(θα πετύχει στους 2 / 3)
 //   — μετά πάτα `Kill` και σε δεύτερο για να δεις το Quorum error.
 // * Στο **Tab 2**, βάλε 5–6 κλειδιά για να δεις να εμφανίζονται ζωντανά τα νέα `sstable-*.sst` αρχεία στον δίσκο.
-// * Στο **Tab 3**, σύρε τα sliders για να βλέπεις το Wasm `batchCosineSimilarity` να ανακατατάσσει τα documents σε < 1ms.
-// Κάνε 1–2 Propose στον Leader — θα δεις τις εγγραφές να εμφανίζονται πράσινες (✔ committed) και στους 5 κόμβους.
+
+// 3. Hybrid Search(Wasm BM25 + SIMD): Με το default κείμενο ERR_WAL_CRC32 και το Storage slider
+// στο 0.90: παρόλο που το doc: 1(LSM - Tree) έχει υψηλότερο καθαρό cosine score(99.4 %)
+// από το doc: 3(69.4 %), το doc: 3 παίρνει ισχυρό BM25 boost από τον κωδικό ERR_WAL_CRC32
+// και ανεβαίνει #1 μέσω RRF! Σβήσε τελείως το κείμενο από το input: το BM25 μηδενίζεται
+// και η κατάταξη γυρίζει αυτόματα σε καθαρό Semantic Vector Search(doc: 1 #1).
+// Γράψε heartbeats στο κείμενο ενώ έχεις το Storage slider στο 0.90: βλέπεις πώς το
+// doc: 2(Raft) ανεβαίνει αμέσως χάρη στο lexical match!
+
 // Στο ** Tab 4 ** Πάτα Crash Node πάνω στον κόμβο με το 👑 Leader — μέσα σε κλάσματα δευτερολέπτου το Term αυξάνεται
 // και ένας άλλος κόμβος παίρνει το στέμμα.Ρίξε 3 κόμβους ταυτόχρονα(ώστε να μείνουν 2 / 5 ζωντανοί) και πάτα Propose:
 // αν υπάρχει ακόμα παλιός Leader, η εγγραφή θα μείνει πορτοκαλί(⏳ uncommitted) επειδή δεν υπάρχει πλειοψηφία(3 / 5)
@@ -36,6 +43,7 @@ import { ShardedCluster } from "./cluster.ts";
 import { VectorDB } from "./vector.ts";
 import { BPlusTree } from "./bptree.ts";
 import { RaftNetwork, RaftNode } from "./raft.ts";
+import { WasmHybridEngine, type WasmHybridDoc } from "./wasm-hybrid.ts";
 import { fnv1a32 } from "../build/release.js";
 
 const PORT = 3000;
@@ -55,6 +63,13 @@ const bptree = new BPlusTree(BPTREE_FILE, 4, 5); // maxKeys=4, 5 σελίδες 
 const lsm = new LSMTreeDB(LSM_DIR, 5); // Μικρό threshold (5) για να βλέπεις γρήγορα τα SSTables!
 const cluster = new ShardedCluster(CLUSTER_DIR, 20, 3, 2, 2);
 const vectorDb = new VectorDB(VECTOR_DIR, 4);
+
+const hybridEngine = new WasmHybridEngine(4);
+const hybridDocsStore = new Map<string, WasmHybridDoc>();
+
+function rebuildWasmHybrid() {
+  hybridEngine.buildIndex(Array.from(hybridDocsStore.values()));
+}
 
 const activeNodes = new Set<string>(["node-1", "node-2", "node-3"]);
 const deadNodes = new Set<string>();
@@ -97,27 +112,65 @@ async function initEngines() {
   }
 
   await vectorDb.init();
-  // Αρχικά 4D embeddings: [Φύση, Τεχνολογία, Φαγητό, Ζώα]
-  if (vectorDb.search([1, 1, 1, 1], 1).length === 0) {
-    await vectorDb.upsert("doc:wasm", [0.05, 0.98, 0.0, 0.0], {
-      title: "WebAssembly & AssemblyScript",
+  if (vectorDb.size === 0) {
+    await vectorDb.upsert("doc:1", [0.95, 0.1, 0.0, 0.0], {
+      title: "LSM-Tree Compaction & Bloom Filters",
+      text: "Βελτιστοποίηση εγγραφών δίσκου με LSM-Tree compaction SSTables και Bloom filters",
     });
-    await vectorDb.upsert("doc:db", [0.0, 0.92, 0.05, 0.0], {
-      title: "LSM-Tree & B+ Tree Internals",
+    await vectorDb.upsert("doc:2", [0.1, 0.95, 0.1, 0.0], {
+      title: "Raft Leader Election & Quorum",
+      text: "Κατανεμημένη συναίνεση Raft με εκλογή Leader heartbeats και πλειοψηφία Quorum",
     });
-    await vectorDb.upsert("doc:olympus", [0.95, 0.0, 0.1, 0.85], {
-      title: "Άγρια πανίδα του Ολύμπου",
+    await vectorDb.upsert("doc:3", [0.85, 0.2, 0.9, 0.0], {
+      title: "WAL Recovery & ERR_WAL_CRC32",
+      text: "Ανάκτηση δεδομένων από Write-Ahead Log και επίλυση σφάλματος ERR_WAL_CRC32",
     });
-    await vectorDb.upsert("doc:food", [0.15, 0.0, 0.98, 0.05], {
-      title: "Παραδοσιακή ελληνική κουζίνα",
-    });
-    await vectorDb.upsert("doc:ai-chef", [0.1, 0.75, 0.8, 0.0], {
-      title: "AI Συνταγές Μαγειρικής",
-    });
-    await vectorDb.upsert("doc:pets", [0.5, 0.05, 0.3, 0.95], {
-      title: "Φροντίδα κατοικίδιων ζώων",
+    await vectorDb.upsert("doc:4", [0.0, 0.1, 0.2, 0.98], {
+      title: "Live Web Dashboard & Canvas",
+      text: "Οπτικοποίηση cluster και διανυσμάτων στο Web Dashboard με HTML Canvas",
     });
   }
+
+  // Φόρτωση όλων των εγγράφων από το VectorDB στο WasmHybridEngine
+  for (const [id, entry] of (vectorDb as any).records?.entries?.() ?? []) {
+    hybridDocsStore.set(id, {
+      id,
+      text: String(entry.metadata?.text ?? entry.metadata?.title ?? id),
+      vector: entry.vector,
+      metadata: entry.metadata,
+    });
+  }
+  // Fallback αν το VectorDB δεν εκθέτει .records, φορτώνουμε τα 4 αρχικά δείγματα:
+  if (hybridDocsStore.size === 0) {
+    const seedDocs: WasmHybridDoc[] = [
+      {
+        id: "doc:1",
+        text: "Βελτιστοποίηση εγγραφών δίσκου με LSM-Tree compaction SSTables και Bloom filters",
+        vector: [0.95, 0.1, 0.0, 0.0],
+        metadata: { title: "LSM-Tree Compaction & Bloom Filters" },
+      },
+      {
+        id: "doc:2",
+        text: "Κατανεμημένη συναίνεση Raft με εκλογή Leader heartbeats και πλειοψηφία Quorum",
+        vector: [0.1, 0.95, 0.1, 0.0],
+        metadata: { title: "Raft Leader Election & Quorum" },
+      },
+      {
+        id: "doc:3",
+        text: "Ανάκτηση δεδομένων από Write-Ahead Log και επίλυση σφάλματος ERR_WAL_CRC32",
+        vector: [0.85, 0.2, 0.9, 0.0],
+        metadata: { title: "WAL Recovery & ERR_WAL_CRC32" },
+      },
+      {
+        id: "doc:4",
+        text: "Οπτικοποίηση cluster και διανυσμάτων στο Web Dashboard με HTML Canvas",
+        vector: [0.0, 0.1, 0.2, 0.98],
+        metadata: { title: "Live Web Dashboard & Canvas" },
+      },
+    ];
+    for (const d of seedDocs) hybridDocsStore.set(d.id, d);
+  }
+  rebuildWasmHybrid();
 }
 
 // Βοηθητική: ανάγνωση JSON body
@@ -255,18 +308,32 @@ const server = http.createServer(async (req, res) => {
     // ================================================================
     // API: Vector Search (Wasm)
     // ================================================================
-    if (req.method === "POST" && path === "/api/vector/search") {
-      const { query, topK = 5 } = await readJson(req);
-      const t0 = performance.now();
-      const results = vectorDb.search(query, topK);
-      const ms = Number((performance.now() - t0).toFixed(3));
-      return sendJson(res, { results, ms });
+    if (req.method === "POST" && path === "/api/vector/upsert") {
+      const { id, title, text, vector } = await readJson(req);
+      const docText = String(text || title || id);
+      const metadata = { title: title || id, text: docText };
+
+      await vectorDb.upsert(id, vector, metadata);
+      hybridDocsStore.set(id, { id, text: docText, vector, metadata });
+      rebuildWasmHybrid();
+
+      return sendJson(res, { ok: true, count: hybridDocsStore.size });
     }
 
-    if (req.method === "POST" && path === "/api/vector/upsert") {
-      const { id, title, vector } = await readJson(req);
-      await vectorDb.upsert(id, vector, { title });
-      return sendJson(res, { ok: true });
+    if (req.method === "POST" && path === "/api/vector/search") {
+      const {
+        queryText = "",
+        query,
+        topK = 5,
+        rrfK = 60,
+      } = await readJson(req);
+      const t0 = performance.now();
+
+      // Εκτέλεση Zero-Copy SIMD Cosine + Wasm BM25 + Wasm RRF μέσα στο WebAssembly!
+      const results = hybridEngine.search(String(queryText), query, topK, rrfK);
+      const elapsedMs = Number((performance.now() - t0).toFixed(3));
+
+      return sendJson(res, { results, elapsedMs });
     }
 
     // ================================================================
