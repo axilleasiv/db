@@ -46,3 +46,10 @@ export {
   bm25AccumulateTerm,
   hybridComputeRRF,
 } from "./vector/hybrid";
+
+export {
+  vecInitBuffers,
+  vecFilterProbeGte,
+  vecBuildHashTable,
+  vecProbeJoinAndAggregate,
+} from "./query/vectorized";

@@ -339,12 +339,108 @@ _(όπου $k = 60$ είναι η κλασική σταθερά εξομάλυν
 
 ---
 
+Για να μετατρέψεις ένα κανονικό κείμενο SQL σε βελτιστοποιημένο πλάνο εκτέλεσης, χρειάζεται μια κλασική **SQL Compiler Pipeline** 3 σταδίων:
+
+1. **Lexer & Parser (`SQL String` $\rightarrow$ `AST`):** Αναγνωρίζει `SELECT`, `FROM`, προαιρετικό `JOIN ... ON`, `WHERE` (με `=`, `!=`, `>`, `>=`, `<`, `<=` και `AND`) και `LIMIT`.
+2. **Logical Planner (`AST` $\rightarrow$ `Volcano PlanNode`):**
+
+- Εφαρμόζει **Predicate Pushdown**: σπρώχνει κάθε συνθήκη `WHERE` στον σωστό πίνακα _πριν_ από το `HashJoin`, ώστε το Join να επεξεργάζεται πολύ λιγότερες γραμμές.
+- Εντοπίζει αν κάποια συνθήκη ελέγχει ισότητα πάνω στο primary key (`_key = '...'` ή `id = 1` όταν το prefix είναι `users:`) και περνάει το `exactKeyMatch` στον `Filter`, ώστε ο Optimizer να το μετατρέψει αυτόματα σε **`IndexPointLookup`**.
+
+3. **Physical Optimizer (`QueryOptimizer.optimize`):** Εφαρμόζει τον κανόνα **Index Selection** και τον **Cost-Based Join Swap** με βάση το `TableCatalog`.
+
+---
+
+Ναι — και εδώ ακριβώς βρίσκεται η καρδιά της επανάστασης που έφεραν συστήματα όπως η **DuckDB**, η **ClickHouse** και το **Apache DataFusion** (τα λεγόμενα _Vectorized Execution Engines_):
+
+Αν δεις τι φτιάξαμε στα `host/query.ts` και `host/sql.ts`, τα **3 επίπεδα** έχουν εντελώς διαφορετικές απαιτήσεις:
+
+| Επίπεδο                                               | Πού ανήκει                       | Γιατί                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. SQL Parser & Optimizer** (`host/sql.ts`)         | **TypeScript (Host)**            | Επεξεργάζεται μικρά strings (`< 1 KB`) μία φορά ανά query (`~0.05 ms`). Το Wasm δεν προσφέρει απολύτως τίποτα εδώ, ενώ η διαχείριση AST/strings είναι πολύ πιο καθαρή στη TS.                                                                                                                      |
+| **2. Volcano Tuple-at-a-Time (`AsyncGenerator`)**     | **TypeScript (Host)**            | Αν έκαναν `call` JS $\leftrightarrow$ Wasm μία-μία γραμμή (`for await (const row)`), το FFI overhead θα έκανε το query πιο αργό από Pure JS.                                                                                                                                                       |
+| **3. Vectorized Execution Engine (Columnar Batches)** | **AssemblyScript (Wasm + SIMD)** | **Εδώ είναι όλο το κέρδος (10x–30x speedup)!** Αντί να περνάς 1 αντικείμενο `{ amount: 950 }` τη φορά, περνάς ένα ολόκληρο **columnar batch** (π.χ. `Float64Array` / `Int32Array` 100.000 τιμών) στη linear memory του Wasm και εκτελείς `Filter`, `HashJoin` και `SUM/GROUP BY` με **Wasm SIMD**! |
+
+---
+
+### Γιατί το Vectorized Execution (Wasm) νικάει το Tuple-at-a-Time (JS)
+
+Στην κλασική προσέγγιση (`JSON.parse` $\rightarrow$ `{ orderId, userId, amount }`):
+
+- Για 500.000 γραμμές, η V8 φτιάχνει **500.000 JS Objects** (heap allocations + pointer chasing + Garbage Collection).
+- Το CPU cache γεμίζει με άχρηστες στήλες που δεν ζητήθηκαν καν στο `SELECT`.
+
+Στο **Columnar / Vectorized Execution** (όπως δουλεύει η **DuckDB-Wasm**):
+
+- Κάθε στήλη ζει σε συνεχόμενο typed array στη μνήμη του Wasm (`userIds: Int32Array`, `amounts: Float64Array`).
+- **Vectorized Filter (`amount >= 900`):** Το Wasm σαρώνει τη στήλη `amounts` και γεμίζει έναν πίνακα δεικτών (**Selection Vector** `sel: Int32Array`) μόνο με τα indices των γραμμών που πέρασαν το φίλτρο — **μηδέν αντιγραφή δεδομένων (Late Materialization)**!
+- **Vectorized HashJoin & GroupBy:** Το Wasm χτίζει έναν **Open-Addressing Hash Table** απευθείας πάνω σε `Int32Array` / `Float64Array` buffers χωρίς JS `Map` objects!
+
+---
+
+### Παράδειγμα: Πώς φαίνεται ένας Vectorized Filter + Aggregate στο Wasm
+
+```ts
+// Στο assembly/query/vectorized.ts (Wasm Linear Memory):
+// Δέχεται pointers σε columnar arrays (amountsPtr, groupIdsPtr) και παράγει Selection Vector!
+
+export function vecFilterGteF64(
+  colPtr: usize,
+  rowCount: i32,
+  threshold: f64,
+  outSelPtr: usize,
+): i32 {
+  let outCount: i32 = 0;
+  for (let i: i32 = 0; i < rowCount; i++) {
+    const val = load<f64>(colPtr + ((<usize>i) << 3));
+    if (val >= threshold) {
+      store<i32>(outSelPtr + ((<usize>outCount) << 2), i);
+      outCount++;
+    }
+  }
+  return outCount; // Επιστρέφει πόσες γραμμές πέρασαν!
+}
+
+export function vecSumSelectedF64(
+  colPtr: usize,
+  selPtr: usize,
+  selCount: i32,
+): f64 {
+  let sum: f64 = 0.0;
+  for (let i: i32 = 0; i < selCount; i++) {
+    const rowIdx = load<i32>(selPtr + ((<usize>i) << 2));
+    sum += load<f64>(colPtr + ((<usize>rowIdx) << 3));
+  }
+  return sum;
+}
+```
+
+Παρατήρησε τι συμβαίνει εδώ:
+
+1. Το `vecFilterGteF64` διαβάζει **μόνο** τη στήλη `amount` και γράφει στο `SelectionVector` (`outSelPtr`) τα indices `[2, 19, 44, ...]`.
+2. Ο επόμενος τελεστής (`vecSumSelectedF64` ή το `HashJoin`) διαβάζει **μόνο τα `selCount` indices**, αγνοώντας εντελώς τις υπόλοιπες γραμμές!
+
+---
+
+Χτίζουμε μια μικρογραφία της **DuckDB-Wasm**: **Vectorized Columnar Execution Engine** στη γραμμική μνήμη του WebAssembly.
+
+Σε αντίθεση με το Volcano model (όπου η V8 φτιάχνει 500.000 ξεχωριστά JS Objects `{ orderId, userId, amount }` και τα περνάει ένα-ένα), εδώ:
+
+1. **Columnar Layout (Zero-Copy):** Κάθε στήλη ζει σε συνεχόμενο typed array στη μνήμη του Wasm (`orderUserIds: Int32Array`, `orderAmounts: Float64Array`, `userIds: Int32Array`, `userCities: Int32Array`, `userActive: Uint8Array`).
+2. **Selection Vector (Late Materialization):** Το φίλτρο `amount >= threshold` **δεν αντιγράφει δεδομένα**. Γράφει σε έναν πίνακα `selVec: Int32Array` μόνο τους δείκτες (`rowIdx`) των γραμμών που πέρασαν.
+3. **Open-Addressing Hash Table (Wasm Linear Probing):** Το `HashJoin` και το `HashAggregate (GROUP BY)` γίνονται με επίπεδους πίνακες ακεραίων στη μνήμη του Wasm — **μηδέν JS `Map` objects, μηδέν Garbage Collection**.
+
+---
+
+- Το **Volcano Engine** είναι ιδανικό για ευέλικτα OLTP queries πάνω σε mixed storage engines (`LSM-Tree` + `B+ Tree`) και `LIMIT` early-termination.
+- Το **Wasm Vectorized Engine** εξαλείφει τα `AsyncGenerator` promises, τα `Map` buckets και τα row allocations, εκτελώντας `Filter` + `HashJoin` + `GROUP BY` σε **λίγα milliseconds** πάνω σε μισό εκατομμύριο γραμμές.
+
 ---
 
 =============================================
 
 - Πρόσθεσε Hybrid Search or **Wasm Hybrid Search** στο Tab 3 του Web Dashboard
--
+- SQL Playground (Tab 6 στο Web Dashboard)
 
 * **Επόμενο βήμα (αν θέλεις):** Μπορείς να κουμπώσεις το `WasmHybridEngine` στο **Tab 3** του Web Dashboard (`host/server.ts` + `public/index.html`) ώστε να έχεις ταυτόχρονα **αναζήτηση κειμένου (BM25)** + **4D Sliders (Wasm SIMD)** + **RRF κατάταξη** σε πραγματικό χρόνο!
 

@@ -19,6 +19,7 @@ const TESTS = [
   "tests/test-optimizer.ts",
   "tests/test-query.ts",
   "tests/test-sql.ts",
+  "tests/test-vectorized-query.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
