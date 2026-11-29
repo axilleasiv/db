@@ -39,3 +39,10 @@ export {
   bptLeafReadKeyAt,
   bptLeafReadValAt,
 } from "./storage/slotted";
+
+export {
+  hybridInitBuffers,
+  hybridResetQuery,
+  bm25AccumulateTerm,
+  hybridComputeRRF,
+} from "./vector/hybrid";

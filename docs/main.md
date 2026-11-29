@@ -291,7 +291,64 @@ Persistent Version Recovery: Αν κλείσεις και ξανανοίξεις
 
 ---
 
+Το **Hybrid Search** συνδυάζει δύο συμπληρωματικούς μηχανισμούς ανάκτησης:
+
+1. **Lexical Search (BM25 / Inverted Index):** Βρίσκει ακριβή ταυτίσματα λέξεων, κωδικών προϊόντων ή σπάνιων όρων (όπου τα embeddings συχνά αστοχούν).
+2. **Semantic Search (VectorDB / Wasm Cosine Similarity):** Βρίσκει εννοιολογικά όμοια κείμενα ακόμα κι αν δεν μοιράζονται καμία κοινή λέξη (π.χ. _«βλάβη»_ vs _«σφάλμα»_).
+3. **Reciprocal Rank Fusion (RRF):** Ενώνει τις δύο κατατάξεις χωρίς να χρειάζεται κανονικοποίηση (normalization) των διαφορετικών κλιμάκων βαθμολογίας (BM25 score $\in [0, \infty)$ vs Cosine $\in [-1, 1]$), με τον τύπο:
+
+$$\text{RRF}(d) = \frac{1}{k + \text{rank}_{\text{BM25}}(d)} + \frac{1}{k + \text{rank}_{\text{Vector}}(d)}$$
+
+_(όπου $k = 60$ είναι η κλασική σταθερά εξομάλυνσης που χρησιμοποιούν Elasticsearch, Qdrant και Weaviate)._
+
+---
+
+Ναι — και εδώ ισχύει ακριβώς ο ίδιος χρυσός κανόνας αρχιτεκτονικής (όπως είδαμε στο B+ Tree και στο Vector Search): το **Wasm** αναλαμβάνει τον βαρύ μαθηματικό υπολογισμό και τη συμπίεση/σάρωση posting lists, ενώ το **TypeScript Host** αναλαμβάνει τη διαχείριση strings και το tokenization.
+
+---
+
+### Πώς μοιράζεται ιδανικά το Hybrid Search (Wasm + TypeScript)
+
+| Βήμα                                  | Πού εκτελείται                 | Γιατί                                                                                                                                                                                                                         |
+| ------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Tokenization & Term Dictionary** | **TypeScript (Host)**          | Τα strings (`"σφάλμα"`, `"ERR_WAL_CRC32"`) και τα `Map<string, termId>` ζουν φυσικά στη JS. Μετατρέπουν κάθε λέξη σε ένα απλό ακέραιο **`termId: i32`** και κάθε έγγραφο σε **`docIdx: i32`**.                                |
+| **2. BM25 Scoring (Posting Lists)**   | **AssemblyScript (Wasm)**      | Τα posting lists αποθηκεύονται ως επίπεδοι πίνακες ακεραίων (`docIds: Int32Array`, `tfs: Int32Array`, `docLengths: Int32Array`) και το Wasm υπολογίζει τα BM25 scores για χιλιάδες έγγραφα χωρίς GC.                          |
+| **3. Vector Cosine Similarity**       | **AssemblyScript (Wasm SIMD)** | Η ήδη υπάρχουσα `simdSearchZeroCopy` (`f32x4`) υπολογίζει τα cosine scores για όλα τα $N$ έγγραφα ταυτόχρονα σε `< 1ms`.                                                                                                      |
+| **4. RRF Fusion & Top-K Selection**   | **AssemblyScript (Wasm)**      | Εφόσον και τα δύο score arrays (`bm25Scores[0..N-1]` και `vectorScores[0..N-1]`) βρίσκονται ήδη στη μνήμη του Wasm, το Wasm τα ταξινομεί, εφαρμόζει το $\frac{1}{k + \text{rank}}$ και επιστρέφει μόνο τα `topK` doc indices! |
+
+---
+
+### Τι πετυχαίνεις με αυτό
+
+- **Μηδέν GC κατά το query:** Ολόκληρος ο αγωγός (`SIMD Cosine` + `BM25` + `RRF`) τρέχει πάνω στους 5 προ-δεσμευμένους `ArrayBuffer` μέσα στο Wasm.
+
+---
+
+Στις κλασικές σχεσιακές και αναλυτικές βάσεις (PostgreSQL, MySQL, SQLite, DuckDB), ένα SQL ερώτημα δεν εκτελείται φορτώνοντας ολόκληρους πίνακες στη μνήμη ανά βήμα. Αντίθετα, μεταγλωττίζεται σε ένα δέντρο τελεστών (**Physical Execution Plan**) που ακολουθεί το **Volcano Iterator Model** (Goetz Graefe, 1994):
+
+- Κάθε τελεστής (`Scan`, `Filter`, `Project`, `HashJoin`, `Sort`, `Limit`) υλοποιεί την ίδια διεπαφή: **`next()`** (στην TypeScript/JavaScript αυτό αντιστοιχεί ακριβώς στα **`AsyncGenerator<Row>`**).
+- **Pull-based εκτέλεση:** Ο τελικός καταναλωτής (π.χ. `LIMIT 5`) ζητά μία γραμμή από τον γονέα του $\rightarrow$ εκείνος ζητά μία γραμμή από το παιδί του $\rightarrow$ μέχρι να φτάσει στη βάση (`LSMTreeDB` ή `BPlusTree`).
+- **Σταθερή RAM ($O(1)$) για streaming τελεστές:** Αν ζητήσεις `LIMIT 5` πάνω σε 10 εκατομμύρια εγγραφές, ο `Scan` διαβάζει μόνο όσες γραμμές χρειάζονται μέχρι να περάσουν 5 από το `Filter`, και μετά σταματά αμέσως! Μόνο οι _Pipeline Breakers_ (`HashJoin` build phase, `Sort`, `GroupBy`) κρατούν προσωρινά κατάσταση.
+
+---
+
+Για να ξαναγράφει αυτόματα ο Optimizer ένα πλάνο εκτέλεσης (όπως κάνουν οι πραγματικοί Query Optimizers στις SQL βάσεις), χρειάζεται δύο πράγματα:
+
+1. **Metadata πάνω στους κόμβους του πλάνου:** Ο `Filter` πρέπει να γνωρίζει αν ελέγχει ισότητα πάνω στο primary key (`exactKeyMatch?: string`), και το `PrefixScan` πρέπει να έχει αναφορά στο `store` και το `tableName` ώστε να μπορεί να αντικατασταθεί από `IndexPointLookup`.
+2. **Στατιστικά Πινάκων (`CatalogStats`):** Για τον **Cost-Based** κανόνα, ο Optimizer συμβουλεύεται το εκτιμώμενο πλήθος εγγραφών (`rowCount`) κάθε πίνακα, ώστε στο `HashJoin` να βάζει **πάντα τον μικρότερο πίνακα στο `buildSide**` (Hash Table στη RAM) και τον μεγαλύτερο στο `probeSide` (Streaming).
+
+---
+
+---
+
 =============================================
+
+- Φτιάξε έναν μικρό SQL parser (SELECT ... FROM ... JOIN ... WHERE ... LIMIT) που μετατρέπει ένα string SQL ερωτήματος αυτόματα σε Volcano Plan και το περνάει από τον QueryOptimizer.
+
+- Πρόσθεσε Hybrid Search or **Wasm Hybrid Search** στο Tab 3 του Web Dashboard
+-
+
+* **Επόμενο βήμα (αν θέλεις):** Μπορείς να κουμπώσεις το `WasmHybridEngine` στο **Tab 3** του Web Dashboard (`host/server.ts` + `public/index.html`) ώστε να έχεις ταυτόχρονα **αναζήτηση κειμένου (BM25)** + **4D Sliders (Wasm SIMD)** + **RRF κατάταξη** σε πραγματικό χρόνο!
 
 Interactive CLI (REPL): Ένα μικρό terminal interface (SET, GET, BEGIN, COMMIT, VSEARCH) για να δοκιμάζεις τη βάση ζωντανά από τη γραμμή εντολών.
 
