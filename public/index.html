@@ -167,6 +167,9 @@
       <button class="tab" onclick="switchTab('bptree')">
         5. B+ Tree & Buffer Pool
       </button>
+      <button class="tab" onclick="switchTab('sql')">
+        6. SQL Console & Optimizer
+      </button>
     </div>
 
     <!-- TAB 1: CONSISTENT HASHING -->
@@ -475,6 +478,120 @@
       </div>
     </div>
 
+    <!-- TAB 6: SQL CONSOLE & QUERY OPTIMIZER -->
+    <div id="tab-sql" class="panel" style="grid-template-columns: 440px 1fr">
+      <div class="card">
+        <h2>SQL Editor (LSM-Tree + B+ Tree)</h2>
+        <p style="font-size: 0.82rem; color: var(--muted); margin-top: 0">
+          Πίνακες: <code>users (userId, name, city, active)</code> στο
+          <b>LSM-Tree</b> &amp;
+          <code>orders (orderId, userId, product, amount)</code> στο
+          <b>B+ Tree</b>.
+        </p>
+
+        <div
+          style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px"
+        >
+          <button
+            class="secondary"
+            style="font-size: 0.78rem; padding: 5px 9px"
+            onclick="setSqlPreset('join')"
+          >
+            Cross-Engine JOIN + Swap
+          </button>
+          <button
+            class="secondary"
+            style="font-size: 0.78rem; padding: 5px 9px"
+            onclick="setSqlPreset('point')"
+          >
+            Index Point Lookup
+          </button>
+          <button
+            class="secondary"
+            style="font-size: 0.78rem; padding: 5px 9px"
+            onclick="setSqlPreset('orders')"
+          >
+            Filter + LIMIT
+          </button>
+        </div>
+
+        <textarea
+          id="sqlInput"
+          rows="6"
+          style="
+            width: 100%;
+            background: #0f172a;
+            color: #f8fafc;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+            font-family: monospace;
+            font-size: 0.88rem;
+            resize: vertical;
+          "
+        >
+SELECT u.name AS customer, u.city, o.product, o.amount
+    FROM orders o
+    JOIN users u ON o.userId = u.userId
+    WHERE u.active = true AND o.amount >= 150
+    LIMIT 5;</textarea>
+
+        <div class="row" style="margin-top: 10px">
+          <button onclick="runSqlQuery()" style="width: 100%">
+            ▶ Εκτέλεση SQL &amp; EXPLAIN
+          </button>
+        </div>
+
+        <div
+          id="sqlError"
+          style="color: #f87171; font-size: 0.84rem; margin-top: 8px"
+        ></div>
+
+        <h3 style="font-size: 0.88rem; margin: 14px 0 6px; color: var(--muted)">
+          Optimizer Rules Applied:
+        </h3>
+        <div
+          id="sqlRules"
+          style="display: flex; flex-direction: column; gap: 6px"
+        ></div>
+
+        <h3 style="font-size: 0.88rem; margin: 14px 0 6px; color: var(--muted)">
+          Optimized Physical Plan (EXPLAIN):
+        </h3>
+        <pre
+          id="sqlExplain"
+          style="
+            background: #0f172a;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+            font-size: 0.8rem;
+            color: #38bdf8;
+            overflow-x: auto;
+            margin: 0;
+          "
+        ></pre>
+      </div>
+
+      <div class="card" style="overflow-x: auto">
+        <h2>
+          Αποτελέσματα Ερωτήματος
+          <span
+            id="sqlMeta"
+            style="font-size: 0.85rem; color: var(--accent)"
+          ></span>
+        </h2>
+        <div
+          id="sqlStatsBar"
+          style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px"
+        ></div>
+        <table>
+          <thead id="sqlThead"></thead>
+          <tbody id="sqlTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <script>
       const COLORS = [
         "#38bdf8",
@@ -490,7 +607,7 @@
       let raftTimer = null;
 
       function switchTab(name) {
-        const tabs = ["cluster", "lsm", "vector", "raft", "bptree"];
+        const tabs = ["cluster", "lsm", "vector", "raft", "bptree", "sql"];
         document
           .querySelectorAll(".tab")
           .forEach((t, i) => t.classList.toggle("active", tabs[i] === name));
@@ -512,6 +629,7 @@
           raftTimer = setInterval(loadRaft, 400);
         }
         if (name === "bptree") loadBpTree();
+        if (name === "sql") runSqlQuery();
       }
 
       // ---------------- RAFT CONSENSUS ----------------
@@ -731,6 +849,79 @@
         document.getElementById("bpLookupMsg").textContent =
           "💾 Όλες οι Dirty σελίδες γράφτηκαν στον δίσκο (Clean)!";
         loadBpTree();
+      }
+
+      // ---------------- SQL CONSOLE & OPTIMIZER ----------------
+      function setSqlPreset(type) {
+        const presets = {
+          join: `SELECT u.name AS customer, u.city, o.product, o.amount\nFROM orders o\nJOIN users u ON o.userId = u.userId\nWHERE u.active = true AND o.amount >= 150\nLIMIT 5;`,
+          point: `SELECT name, city, active\nFROM users\nWHERE userId = 2;`,
+          orders: `SELECT orderId, product, amount\nFROM orders\nWHERE amount >= 200\nLIMIT 3;`,
+        };
+        document.getElementById("sqlInput").value = presets[type];
+        runSqlQuery();
+      }
+
+      async function runSqlQuery() {
+        const sql = document.getElementById("sqlInput").value;
+        const errBox = document.getElementById("sqlError");
+        errBox.textContent = "";
+
+        const res = await (
+          await fetch("/api/sql/execute", {
+            method: "POST",
+            body: JSON.stringify({ sql }),
+          })
+        ).json();
+
+        if (res.error) {
+          errBox.textContent = "❌ " + res.error;
+          return;
+        }
+
+        document.getElementById("sqlMeta").textContent =
+          `— ${res.rows.length} γραμμές σε ${res.ms} ms`;
+
+        document.getElementById("sqlRules").innerHTML =
+          res.appliedRules.length === 0
+            ? `<span style="color:var(--muted); font-size:0.8rem;">(Δεν χρειάστηκε rewrite — το πλάνο ήταν ήδη βέλτιστο)</span>`
+            : res.appliedRules
+                .map(
+                  (
+                    r,
+                  ) => `<div style="background:#064e3b; border:1px solid #10b981; border-radius:6px; padding:6px 8px; font-size:0.78rem;">
+                        <b>⚡ ${r.rule}:</b> ${r.detail}
+                      </div>`,
+                )
+                .join("");
+
+        document.getElementById("sqlExplain").textContent =
+          res.optimizedExplain;
+
+        const s = res.stats;
+        const badge = (label, val) =>
+          `<span class="pill" style="background:#0f172a; border:1px solid var(--border); color:var(--text);">${label}: <b style="color:var(--accent);">${val}</b></span>`;
+        document.getElementById("sqlStatsBar").innerHTML =
+          badge("Rows Scanned", s.rowsScanned) +
+          badge("Filtered Out", s.rowsFilteredOut) +
+          badge("Rows Joined", s.rowsJoined);
+
+        if (res.rows.length === 0) {
+          document.getElementById("sqlThead").innerHTML = "";
+          document.getElementById("sqlTbody").innerHTML =
+            `<tr><td style="color:var(--muted);">Δεν βρέθηκαν εγγραφές.</td></tr>`;
+          return;
+        }
+
+        const cols = Object.keys(res.rows[0]);
+        document.getElementById("sqlThead").innerHTML =
+          `<tr>${cols.map((c) => `<th>${c}</th>`).join("")}</tr>`;
+        document.getElementById("sqlTbody").innerHTML = res.rows
+          .map(
+            (row) =>
+              `<tr>${cols.map((c) => `<td>${JSON.stringify(row[c])}</td>`).join("")}</tr>`,
+          )
+          .join("");
       }
 
       // ---------------- CLUSTER ----------------

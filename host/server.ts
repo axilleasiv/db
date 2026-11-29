@@ -25,6 +25,7 @@
 // και ένας άλλος κόμβος παίρνει το στέμμα.Ρίξε 3 κόμβους ταυτόχρονα(ώστε να μείνουν 2 / 5 ζωντανοί) και πάτα Propose:
 // αν υπάρχει ακόμα παλιός Leader, η εγγραφή θα μείνει πορτοκαλί(⏳ uncommitted) επειδή δεν υπάρχει πλειοψηφία(3 / 5)
 // — και μόλις πατήσεις Reconnect στον 3ο κόμβο, θα γίνει αυτόματα πράσινη(✔) σε όλους!
+
 // Μπες στο 5. B+ Tree & Buffer Pool:Πάτα 2–3 φορές το +5 Τυχαία Κλειδιά:
 // θα δεις τις σελίδες να σπάνε (Leaf Splits $\rightarrow$ Internal Splits),
 // το δέντρο να ψηλώνει σε 3 επίπεδα, και τα κουτιά των σελίδων να αλλάζουν χρώμα
@@ -35,6 +36,23 @@
 // Πάτα Flush Dirty για να δεις όλες τις ✏️ Dirty σελίδες στη RAM να γράφονται στον δίσκο
 // και να γίνονται ✔ Clean.
 
+// Για να γίνει εντυπωσιακό το 6ο Tab(SQL Console), θα συνδέσουμε το SQLCompiler
+// και τον QueryOptimizer πάνω σε δύο διαφορετικές μηχανές αποθήκευσης ταυτόχρονα: Ο πίνακας
+// users αποθηκεύεται στο LSM - Tree(lsm, με prefix users: ).Ο πίνακας orders αποθηκεύεται
+// στο B + Tree(bptree, με prefix orders: ).Έτσι, όταν εκτελείς ένα SQL JOIN, η βάση εκτελεί
+// στην πράξη Cross - Engine Federated Query ανάμεσα στο LSM - Tree και το B + Tree,
+// δείχνοντάς σου το EXPLAIN δέντρο, τους κανόνες του Optimizer(IndexSelectionRule, CostBasedJoinSwap),
+// τις μετρικές εκτέλεσης(rowsScanned, rowsJoined, ms) και τον πίνακα αποτελεσμάτων!
+
+// Μπες στο **6. SQL Console & Optimizer**:
+// 1. ** Cross - Engine JOIN + Swap:** Το default query γράφει`FROM orders o JOIN users u`
+// (μεγάλος πίνακας πρώτος).Ο Optimizer ενεργοποιεί αυτόματα το ** `⚡ CostBasedJoinSwap` **,
+// αντιστρέφει το `HashJoin` ώστε το μικρό `users` να γίνει Build Side στη RAM, σπρώχνει
+// τα `WHERE` φίλτρα πριν το Join και φέρνει τα αποτελέσματα από τις δύο διαφορετικές μηχανές
+// αποθήκευσης! 2. ** Index Point Lookup:** Πάτα το preset ** Index Point Lookup **
+// (`WHERE userId = 2`): ο Optimizer ενεργοποιεί το ** `⚡ IndexSelectionRule` **, αντικαθιστά
+// το `PrefixScan` με`IndexPointLookup(users [users:2])` και βλέπεις ** `Rows Scanned: 1` ** !
+
 import http from "node:http";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -44,6 +62,8 @@ import { VectorDB } from "./vector.ts";
 import { BPlusTree } from "./bptree.ts";
 import { RaftNetwork, RaftNode } from "./raft.ts";
 import { WasmHybridEngine, type WasmHybridDoc } from "./wasm-hybrid.ts";
+import { QueryExecutor, type KeyValueStoreAdapter } from "./query.ts";
+import { SQLCompiler, type DatabaseCatalog } from "./sql.ts";
 import { fnv1a32 } from "../build/release.js";
 
 const PORT = 3000;
@@ -96,6 +116,55 @@ async function initEngines() {
   if (existingBp.length === 0) {
     for (const k of [10, 20, 30, 40, 50, 60, 70]) {
       await bptree.set(`k:${String(k).padStart(3, "0")}`, `val-${k}`);
+    }
+  }
+
+  // Seed SQL demo tables (users στο LSM-Tree, orders στο B+ Tree)
+  if ((await lsm.get("users:1")) === null) {
+    await lsm.set(
+      "users:1",
+      JSON.stringify({ userId: 1, name: "Ελένη", city: "Αθήνα", active: true }),
+    );
+    await lsm.set(
+      "users:2",
+      JSON.stringify({
+        userId: 2,
+        name: "Νίκος",
+        city: "Θεσσαλονίκη",
+        active: true,
+      }),
+    );
+    await lsm.set(
+      "users:3",
+      JSON.stringify({
+        userId: 3,
+        name: "Μαρία",
+        city: "Πάτρα",
+        active: false,
+      }),
+    );
+    await lsm.set(
+      "users:4",
+      JSON.stringify({
+        userId: 4,
+        name: "Γιώργος",
+        city: "Αθήνα",
+        active: true,
+      }),
+    );
+  }
+
+  if ((await bptree.get("orders:101")) === null) {
+    const sampleOrders = [
+      { orderId: 101, userId: 1, product: "NVMe SSD 2TB", amount: 180 },
+      { orderId: 102, userId: 1, product: "DDR5 RAM 64GB", amount: 240 },
+      { orderId: 103, userId: 2, product: "Mechanical Keyboard", amount: 140 },
+      { orderId: 104, userId: 3, product: "4K Monitor", amount: 490 },
+      { orderId: 105, userId: 4, product: "USB-C Dock", amount: 95 },
+      { orderId: 106, userId: 2, product: "GPU RTX", amount: 850 },
+    ];
+    for (const o of sampleOrders) {
+      await bptree.set(`orders:${o.orderId}`, JSON.stringify(o));
     }
   }
 
@@ -415,6 +484,63 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && path === "/api/bptree/flush") {
       await bptree.pool.flushAll();
       return sendJson(res, { ok: true });
+    }
+
+    // ================================================================
+    // API: SQL Console (Parser -> AST -> Optimizer -> Volcano Executor)
+    // ================================================================
+    if (req.method === "POST" && path === "/api/sql/execute") {
+      const { sql } = await readJson(req);
+      if (!sql || typeof sql !== "string") {
+        return sendJson(res, { error: "Δώσε έγκυρο SQL query." }, 400);
+      }
+
+      try {
+        const ordersAdapter: KeyValueStoreAdapter = {
+          get: (k) => bptree.get(k),
+          scan: (s, e) => bptree.rangeScan(s, e),
+        };
+
+        // Υπολογισμός τρέχοντος πλήθους εγγραφών ανά πίνακα για το Cost-Based Optimizer
+        const userRows = await lsm.scan("users:", "users:\uffff");
+        const orderRows = await bptree.rangeScan("orders:", "orders:\uffff");
+
+        const catalog: DatabaseCatalog = {
+          tables: {
+            users: {
+              store: lsm,
+              prefix: "users:",
+              primaryKeyField: "userId",
+            },
+            orders: {
+              store: ordersAdapter,
+              prefix: "orders:",
+              primaryKeyField: "orderId",
+            },
+          },
+          rowCounts: {
+            users: userRows.length,
+            orders: orderRows.length,
+          },
+        };
+
+        const { ast, logicalPlan, optimizedPlan, appliedRules } =
+          SQLCompiler.compile(sql, catalog);
+        const { rows, stats, ms } = await QueryExecutor.run(optimizedPlan);
+
+        return sendJson(res, {
+          ok: true,
+          ast,
+          logicalExplain: QueryExecutor.explain(logicalPlan),
+          optimizedExplain: QueryExecutor.explain(optimizedPlan),
+          appliedRules,
+          stats,
+          ms,
+          rows,
+        });
+      } catch (err: any) {
+        return sendJson(res, { error: err?.message ?? String(err) }, 400);
+      }
     }
 
     sendJson(res, { error: "Not Found" }, 404);
