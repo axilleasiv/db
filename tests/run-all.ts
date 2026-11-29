@@ -18,6 +18,7 @@ const TESTS = [
   "tests/test-wasm-hybrid.ts",
   "tests/test-optimizer.ts",
   "tests/test-query.ts",
+  "tests/test-sql.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -31,6 +32,7 @@ const TEMP_DIRS = [
   "hybrid-test-data",
   "optimizer-test-data",
   "query-test-data",
+  "sql-test-data",
 ];
 
 async function runAll() {
