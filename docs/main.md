@@ -437,12 +437,39 @@ export function vecSumSelectedF64(
 
 ---
 
+Το **Two-Phase Commit (2PC)** εξασφαλίζει **Ατομικότητα (Atomicity)** σε συναλλαγές που αγγίζουν πολλαπλά shards: είτε εφαρμόζονται οι αλλαγές σε **όλους** τους κόμβους, είτε **πουθενά** (Rollback).
+
+Η εκτέλεση χωρίζεται σε 2 αυστηρές φάσεις που συντονίζει ο **`TransactionCoordinator`**:
+
+1. **Phase 1 — Prepare (Voting Phase):** Ο Coordinator ρωτά όλους τους εμπλεκόμενους κόμβους (_Participants_) αν μπορούν να δεσμεύσουν τα κλειδιά (locks) και να γράψουν τις αλλαγές με ασφάλεια. Κάθε κόμβος απαντά **`YES`** (κρατώντας τα locks) ή **`NO`**.
+2. **Phase 2 — Commit / Abort (Decision Phase):**
+
+- Αν ψήφισαν **όλοι `YES**`: ο Coordinator καταγράφει την απόφαση **`COMMIT`** στο log του και δίνει εντολή σε όλους να εφαρμόσουν τις αλλαγές στο storage (`LSMTreeDB`) και να ελευθερώσουν τα locks.
+- Αν έστω και **ένας** ψήφισε **`NO`** (ή έπεσε): ο Coordinator καταγράφει **`ABORT`** και όλοι οι κόμβοι πετούν τις προσωρινές αλλαγές και ελευθερώνουν τα locks.
+
+---
+
+Στις πραγματικές βάσεις δεδομένων (PostgreSQL, InnoDB, SQLite), η αντοχή σε απότομη διακοπή ρεύματος (**Durability & Atomicity**) βασίζεται στον αλγόριθμο **ARIES (Write-Ahead Logging)** με 3 φάσεις ανάκτησης κατά την επανεκκίνηση:
+
+1. **Analysis Phase:** Διαβάζει το WAL από την αρχή (ή το τελευταίο checkpoint), εντοπίζει ποιες συναλλαγές ολοκληρώθηκαν (**Committed**) και ποιες έμειναν στη μέση (**In-Flight / Uncommitted**) τη στιγμή του crash. Παράλληλα αγνοεί τυχόν **Torn Writes** (μισογραμμένες εγγραφές στο τέλος του αρχείου λόγω διακοπής ρεύματος).
+2. **Redo Phase:** Επαναλαμβάνει (`afterImage`) όλες τις εγγραφές των **Committed** συναλλαγών που χάθηκαν επειδή βρίσκονταν ακόμα στη RAM και δεν είχαν γραφτεί στο κύριο αρχείο δεδομένων.
+3. **Undo Phase:** Αναιρεί (`beforeImage`) από το τέλος προς την αρχή όλες τις αλλαγές των **Uncommitted** συναλλαγών που είχαν τυχόν «ξεφύγει» (steal policy) στον δίσκο πριν το crash.
+
+---
+
+---
+
 =============================================
 
-- Πρόσθεσε Hybrid Search or **Wasm Hybrid Search** στο Tab 3 του Web Dashboard
-- SQL Playground (Tab 6 στο Web Dashboard)
+Write-Ahead Log (WAL) Recovery & Crash Simulation
+Τι λύνει: Τι συμβαίνει αν κοπεί το ρεύμα (process.exit(1)) ενώ υπάρχουν Dirty σελίδες στη RAM του Wasm B+ Tree ή uncompacted εγγραφές στο MemTable;
 
-* **Επόμενο βήμα (αν θέλεις):** Μπορείς να κουμπώσεις το `WasmHybridEngine` στο **Tab 3** του Web Dashboard (`host/server.ts` + `public/index.html`) ώστε να έχεις ταυτόχρονα **αναζήτηση κειμένου (BM25)** + **4D Sliders (Wasm SIMD)** + **RRF κατάταξη** σε πραγματικό χρόνο!
+Τι χτίζουμε: Ένα κλασικό ARIES-style Redo/Undo Recovery test όπου γράφουμε μισοτελειωμένες συναλλαγές στο WAL, «σκοτώνουμε» βίαια τη διεργασία, ξανανοίγουμε τη βάση και επαληθεύουμε ότι τα committed δεδομένα σώθηκαν και τα uncommitted απορρίφθηκαν.
+
+3. Ενσωμάτωση & Unified Benchmark Suite (End-to-End)
+   Τι λύνει: Να ενοποιήσουμε όλα τα νέα Wasm modules (WasmBPlusTree, WasmHybridEngine, WasmVectorizedEngine) στο κεντρικό npm run bench και npm test, ώστε με μία εντολή να βλέπεις συγκεντρωτικά όλα τα speedups (Pure TS vs Wasm Zero-Copy / SIMD) της βάσης.
+
+- **Επόμενο βήμα (αν θέλεις):** Μπορείς να κουμπώσεις το `WasmHybridEngine` στο **Tab 3** του Web Dashboard (`host/server.ts` + `public/index.html`) ώστε να έχεις ταυτόχρονα **αναζήτηση κειμένου (BM25)** + **4D Sliders (Wasm SIMD)** + **RRF κατάταξη** σε πραγματικό χρόνο!
 
 Interactive CLI (REPL): Ένα μικρό terminal interface (SET, GET, BEGIN, COMMIT, VSEARCH) για να δοκιμάζεις τη βάση ζωντανά από τη γραμμή εντολών.
 
