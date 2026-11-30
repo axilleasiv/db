@@ -37,6 +37,9 @@ const TESTS = [
   "tests/test-cdc-mv.ts",
   "tests/test-external-sort.ts",
   "tests/test-fuzzy.ts",
+  "tests/test-pq.ts",
+  "tests/test-swim-gossip.ts",
+  "tests/test-art.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος

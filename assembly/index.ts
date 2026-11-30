@@ -170,3 +170,30 @@ export {
   trieFuzzySearch,
   fuzzyEditDistanceU16,
 } from "./fuzzy";
+
+export {
+  pqInitArena,
+  pqResetArena,
+  pqAllocAligned,
+  pqTrainSubspace,
+  pqEncodeBatch,
+  pqDecodeVector,
+  pqComputeDistanceTable,
+  pqSearchAdcTopK,
+} from "./pq";
+
+export {
+  artInitArena,
+  artReset,
+  artAllocAligned,
+  artGetArenaBasePtr,
+  artGetKeyScratchPtr,
+  artGetOutLeavesPtr,
+  artWasFound,
+  artGetStatsPtr,
+  artInsertScratch,
+  artLookupScratch,
+  artPrefixScanScratch,
+  artInsertPackedBatch,
+  artLookupPackedBatch,
+} from "./art";
