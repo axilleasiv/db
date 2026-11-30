@@ -53,3 +53,11 @@ export {
   vecBuildHashTable,
   vecProbeJoinAndAggregate,
 } from "./query/vectorized";
+
+export {
+  merkleInit,
+  merkleReset,
+  merkleHashScratch,
+  merkleInsertEntry,
+  merkleBuildTree,
+} from "./merkle";

@@ -24,6 +24,7 @@ const TESTS = [
   "tests/test-recovery.ts",
   "tests/test-vector-clock.ts",
   "tests/test-crdt.ts",
+  "tests/test-merkle.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -39,6 +40,7 @@ const TEMP_DIRS = [
   "query-test-data",
   "sql-test-data",
   "recovery-test-data",
+  "merkle-test-data",
 ];
 
 async function runAll() {

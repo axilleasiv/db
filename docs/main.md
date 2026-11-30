@@ -483,9 +483,40 @@ export function vecSumSelectedF64(
 
 ---
 
+Σύντομη απάντηση: **Όχι για τα περισσότερα από τα τελευταία 4** — και αυτό επιβεβαιώνει ότι η κατανομή που έχουμε κάνει (TypeScript για I/O, δίκτυο, συντονισμό και μικρά metadata / Wasm για βαριούς υπολογισμούς πάνω σε επίπεδους πίνακες) είναι ήδη η σωστή.
+
+| Υλοποίηση                      | Πού ανήκει                                                           | Γιατί                                                                                                                                                                                  |
+| ------------------------------ | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Two-Phase Commit (2PC)**     | **TypeScript (Host)**                                                | Καθαρά ασύγχρονος συντονισμός (`Promise.all`), δίκτυο και locks. Το Wasm δεν έχει κανένα κέρδος σε I/O-bound πρωτόκολλα.                                                               |
+| **ARIES WAL Recovery**         | **TypeScript (Host)**                                                | Κυριαρχεί το disk I/O (`datasync`, ανάγνωση αρχείων). Επιπλέον, το `node:crypto` (SHA-256) τρέχει ήδη σε native C++/OpenSSL.                                                           |
+| **Vector Clocks**              | **TypeScript (Host)**                                                | Κάθε ρολόι έχει συνήθως 3–10 κόμβους. Η σύγκριση 5 ζευγών στη V8 παίρνει νανοδευτερόλεπτα — το κόστος κλήσης JS $\leftrightarrow$ Wasm θα ήταν μεγαλύτερο από τον ίδιο τον υπολογισμό. |
+| **CRDTs (PN-Counter, OR-Set)** | **TypeScript** _(σε μικρή κλίμακα)_ / **Wasm** _(σε μεγάλη κλίμακα)_ | Για ένα καλάθι αγορών 10 προϊόντων ή 5 κόμβους, η TypeScript είναι ιδανική. Σε **μεγάλη κλίμακα** όμως, το Wasm αλλάζει το παιχνίδι.                                                   |
+
+---
+
+### Οι 2 περιπτώσεις όπου το Wasm αξίζει πραγματικά εδώ
+
+1. **Large-Scale CRDTs (όπως Automerge & Loro):**
+   Όταν ένα CRDT δεν κρατάει 10 προϊόντα αλλά **εκατοντάδες χιλιάδες στοιχεία/tombstones** (π.χ. collaborative text editor ή analytics counters σε χιλιάδες edge nodes), τα JS `Map`/`Set` καταναλώνουν τεράστια RAM και προκαλούν GC pauses. Εκεί το Wasm (με επίπεδους πίνακες ακεραίων, **Run-Length Encoding** στα tombstones και **SIMD `i32x4.max**` για merge χιλιάδων counters) δίνει 10x–50x κέρδος σε μνήμη και ταχύτητα.
+2. **Binary WAL Framing + Wasm CRC32:**
+   Στο `host/recovery.ts` χρησιμοποιήσαμε JSON γραμμές για εκπαιδευτική απλότητα. Σε μια production μηχανή, το WAL γράφεται σε **δυαδικό format** (fixed headers + payload + Wasm `CRC32` που ήδη έχουμε στο `assembly/`), ώστε η ανάγνωση και επαλήθευση εκατομμυρίων εγγραφών κατά το recovery να γίνεται χωρίς `JSON.parse`.
+
+---
+
+Τα **Merkle Trees** (όπως χρησιμοποιούνται στα **Amazon Dynamo, Cassandra και Riak**) επιτρέπουν σε δύο replicas να εντοπίσουν ποιες ακριβώς εγγραφές τους διαφέρουν μετά από ένα network partition, ανταλλάσσοντας αρχικά μόνο μικρά hashes ($O(\log N)$ κόμβους) αντί για ολόκληρη τη βάση.
+
+Η υλοποίηση χωρίζεται ιδανικά σε **Wasm + TypeScript**:
+
+1. **Wasm (`assembly/merkle.ts`):** Υπολογίζει τα 32-bit FNV-1a hashes, συνδυάζει ανεξαρτήτως σειράς εισαγωγής (με αντιμεταθετικό `XOR` πάνω σε 64-bit fingerprints) τα entries κάθε bucket στα φύλλα, και χτίζει το δυαδικό Merkle Tree μέχρι τη ρίζα στη linear memory.
+2. **TypeScript (`host/merkle.ts`):** Συγκρίνει δύο replicas **top-down** ξεκινώντας από το Root Hash, κατεβαίνει _μόνο_ στα κλαδιά που διαφέρουν, και συγχρονίζει αποκλειστικά τα κλειδιά των «ύποπτων» buckets.
+
 ---
 
 =============================================
+
+- HyperLogLog & Count-Min Sketch στο Wasm
+- Roaring Bitmaps στο Wasm (AND/OR Bitmap Indexes)
+- Ενοποίηση όλων των νέων Tests & Wasm Benchmarks
 
 Έχετε ήδη καλύψει σχεδόν όλο το φάσμα μιας σύγχρονης βάσης δεδομένων (Storage Engines, Distributed Consensus, Transactions/Recovery, Vector/Hybrid Search, SQL Compiler & Vectorized Execution).
 
@@ -509,6 +540,107 @@ export function vecSumSelectedF64(
 ### 4. Deadlock Detection (Wait-For Graph) & 2PL Locking
 
 - **Τι είναι:** Στο 2PC είδαμε lock conflicts με άμεσο abort. Στις κλασικές SQL βάσεις (PostgreSQL, MySQL), οι συναλλαγές περιμένουν η μία την άλλη (Two-Phase Locking) και ένας **Deadlock Detector** ψάχνει για κύκλους στον γράφο αναμονής (_Wait-For Graph_) ώστε να «σκοτώσει» τη νεότερη συναλλαγή.
+
+---
+
+Ναι — υπάρχουν **4 εντελώς διαφορετικές κατηγορίες** από τις συνηθισμένες (που χρησιμοποιούνται σε production βάσεις όπως Redis, Cassandra, PostGIS και Neo4j) και ταιριάζουν γάντι στο Wasm + TypeScript setup σου:
+
+### 1. Merkle Trees (Anti-Entropy Sync μεταξύ Replicas)
+
+- **Τι λύνει:** Έχεις ήδη Dynamo Quorum και Vector Clocks, αλλά πώς εντοπίζουν δύο shards ποια ακριβώς κλειδιά τους διαφέρουν μετά από ένα μεγάλο network partition, **χωρίς** να στείλουν εκατομμύρια εγγραφές στο δίκτυο;
+- **Πώς δουλεύει:** Κάθε κόμβος χτίζει ένα δέντρο από hashes (χρησιμοποιώντας τα `FNV-1a` / `MurmurHash3` του Wasm σου). Αν τα root hashes ταυτίζονται, οι κόμβοι είναι 100% συγχρονισμένοι. Αν διαφέρουν, κατεβαίνουν μόνο στα κλαδιά που διαφέρουν ($O(\log N)$ bandwidth). _(Χρησιμοποιείται σε DynamoDB, Cassandra, Riak)._
+
+### 2. Probabilistic Data Structures στο Wasm (HyperLogLog & Count-Min Sketch)
+
+- **Τι λύνει:** Πώς υπολογίζει μια βάση `SELECT COUNT(DISTINCT user_id)` πάνω σε 100 εκατομμύρια γραμμές χρησιμοποιώντας μόλις **12 KB RAM** (αντί για gigabytes), ή πώς εκτιμά ο Query Optimizer τα πιο συχνά κλειδιά (_heavy hitters_);
+- **Πώς δουλεύει:**
+- **HyperLogLog (HLL):** Μετράει μοναδικά στοιχεία με `< 1%` σφάλμα μέσω bit-manipulation (`clz32` στο Wasm).
+- **Count-Min Sketch:** Εκτιμά συχνότητες στοιχείων με σταθερή μνήμη.
+  _(Χρησιμοποιούνται σε Redis, ClickHouse, PostgreSQL, BigQuery)._
+
+### 3. Spatial Indexing (Geohash / R-Tree)
+
+- **Τι λύνει:** Γεωχωρικά ερωτήματα τύπου _«βρες όλα τα καταστήματα σε ακτίνα 2 km»_ ή _«μέσα σε αυτό το bounding box»_, όπου τα κλασικά B+ Trees αποτυγχάνουν (επειδή έχουν μόνο 1 διάσταση).
+- **Πώς δουλεύει:** Το **Geohash** (bit-interleaving στο Wasm) μετατρέπει `(lat, lon)` σε ένα 1D string/integer που μπαίνει απευθείας στο υπάρχον `WasmBPlusTree` σου για range scans, ενώ το **R-Tree** οργανώνει 2D ορθογώνια (Bounding Boxes). _(Χρησιμοποιείται σε PostGIS, MongoDB, Redis Geo)._
+
+### 4. Graph Engine (CSR Format + Shortest Path / PageRank στο Wasm)
+
+- **Τι λύνει:** Σχέσεις πολλών επιπέδων (_«φίλοι φίλων»_, fraud detection, dependency resolution) όπου τα πολλαπλά SQL `JOIN` γίνονται αργά.
+- **Πώς δουλεύει:** Αποθήκευση του γράφου σε **Compressed Sparse Row (CSR)** μορφή (δύο επίπεδοι `Int32Array` στη linear memory του Wasm) και εκτέλεση **BFS / Dijkstra / PageRank** χωρίς GC.
+
+---
+
+Υπάρχουν ακόμη **4 εξαιρετικά ενδιαφέροντα κομμάτια** από τον κόσμο των σύγχρονων βάσεων δεδομένων (ClickHouse, PostgreSQL, Lucene, Cassandra) που δεν έχουμε αναφέρει ακόμα και κουμπώνουν πολύ ωραία πάνω σε όσα έχεις ήδη χτίσει:
+
+### 1. Roaring Bitmaps στο Wasm (Fast Multi-Column Filtering)
+
+- **Τι λύνει:** Όταν έχεις ένα SQL ερώτημα με πολλά φίλτρα (`WHERE city = 'Αθήνα' AND active = true AND tier = 'PRO'`), αντί να σαρώνεις γραμμές, η βάση κρατάει ένα συμπιεσμένο **Bitmap Index** ανά τιμή και κάνει απλά **`AND` / `OR` bitwise operations** στο Wasm.
+- **Γιατί είναι ξεχωριστό:** Τα **Roaring Bitmaps** χωρίζουν τα 32-bit IDs σε blocks των 65.536 και διαλέγουν δυναμικά ανάμεσα σε sorted array (για αραιά δεδομένα) ή bitset (για πυκνά). Είναι το μυστικό πίσω από την ταχύτητα των **Apache Lucene, ClickHouse, Druid και Pinot**.
+
+### 2. Change Data Capture (CDC) & Incremental Materialized Views
+
+- **Τι λύνει:** Πώς ενημερώνονται σε πραγματικό χρόνο εξωτερικά συστήματα (search indexes, analytics, caches) ή ένα **Materialized View** (π.χ. _συνολικές πωλήσεις ανά πόλη_) χωρίς να ξανατρέχει το `GROUP BY` από την αρχή;
+- **Πώς δουλεύει:** Ένας **CDC Streamer** διαβάζει ζωντανά το **WAL** που ήδη έχεις, εκπέμπει events (`INSERT` / `UPDATE` / `DELETE`) και το Materialized View εφαρμόζει μόνο το delta (`+newAmount - oldAmount`) σε $O(1)$. _(Η λογική πίσω από Debezium, Kafka Connect, Materialize)._
+
+### 3. External Merge Sort (Spill-to-Disk)
+
+- **Τι λύνει:** Πώς εκτελεί μια βάση `ORDER BY amount DESC` πάνω σε 10 GB δεδομένων όταν έχει διαθέσιμα μόνο 64 MB RAM;
+- **Πώς δουλεύει:** Διαβάζει κομμάτια που χωράνε στη RAM, τα ταξινομεί, τα γράφει σε προσωρινά αρχεία στον δίσκο (**Sorted Runs**) και στο τέλος κάνει **K-Way Merge** με ένα Min-Heap, διαβάζοντας streaming από όλα τα αρχεία ταυτόχρονα. _(Κλασικός μηχανισμός σε PostgreSQL, MySQL, DuckDB)._
+
+### 4. Fuzzy Search (Levenshtein Automaton) & Prefix Trie στο Wasm
+
+- **Τι λύνει:** Αναζήτηση με **ορθογραφικά λάθη** (π.χ. γράφεις `"compakton"` και βρίσκει `"compaction"`) και στιγμιαίο **Autocomplete** πάνω στο Inverted Index σου.
+- **Πώς δουλεύει:** Το **Trie** βρίσκει όλα τα prefix matches σε $O(L)$ (μήκος λέξης) και ο υπολογισμός **Levenshtein / Damerau-Levenshtein distance** στο Wasm φιλτράρει το λεξιλόγιο σε χιλιοστά του δευτερολέπτου, αναβαθμίζοντας το Hybrid Search σου σε επίπεδο **Meilisearch / Elasticsearch**.
+
+---
+
+Ναι — αν θέλεις να καλύψεις και τα τελευταία μεγάλα κεφάλαια των σύγχρονων production βάσεων (CockroachDB, Faiss/Milvus, DuckDB/HyPer, PostgreSQL Enterprise), υπάρχουν **4 ακόμη ξεχωριστά κομμάτια** που δεν έχουμε αγγίξει καθόλου:
+
+### 1. Gossip Protocol (SWIM) — Cluster Membership & Failure Detection
+
+- **Τι λύνει:** Μέχρι τώρα οι κόμβοι στο Raft, το Dynamo και το 2PC δηλώνονται στατικά στον κώδικα. Πώς ανακαλύπτει ένα cluster αυτόματα ότι μπήκε ένας νέος κόμβος ή ότι «έπεσε» ένας παλιός, χωρίς κεντρικό server;
+- **Πώς δουλεύει:** Κάθε κόμβος στέλνει περιοδικά `PING` σε έναν τυχαίο γείτονα. Αν δεν απαντήσει, ζητά από $k$ άλλους κόμβους να κάνουν `PING-REQ` (έμμεσο έλεγχο) πριν τον μαρκάρει `SUSPECT` $\rightarrow$ `DEAD`, και διαδίδει την αλλαγή σε όλο το cluster σε $O(\log N)$ γύρους. _(Χρησιμοποιείται σε Cassandra, CockroachDB, Consul)._
+
+### 2. Product Quantization (PQ) στο Wasm — 32x–64x Συμπίεση Διανυσμάτων
+
+- **Τι λύνει:** Έχεις ήδη `Int8 Quantization` (4x συμπίεση), `IVF` και `HNSW`. Τι γίνεται όμως όταν έχεις 10 εκατομμύρια διανύσματα 1536 διαστάσεων (όπως του OpenAI) που δεν χωράνε στη RAM;
+- **Πώς δουλεύει:** Κόβει κάθε διάνυσμα σε $M$ υπο-διανύσματα (π.χ. 8 κομμάτια), φτιάχνει ένα μικρό codebook (centroids) για κάθε κομμάτι και αποθηκεύει μόνο 1 byte ID ανά κομμάτι. Η αναζήτηση γίνεται με **Asymmetric Distance Computation (ADC)** μέσω lookup tables στο Wasm — χωρίς καν να αποσυμπιεστούν τα διανύσματα! _(Ο πυρήνας των Faiss, Milvus, Qdrant)._
+
+### 3. Adaptive Radix Tree (ART) — Υπερταχύς In-Memory Index
+
+- **Τι λύνει:** Τα B+ Trees κάνουν πολλές συγκρίσεις κλειδιών και υποφέρουν από CPU cache misses όταν τα κλειδιά είναι strings (π.χ. URLs, UUIDs, prefixes).
+- **Πώς δουλεύει:** Ένα prefix-compressed radix tree που προσαρμόζει δυναμικά το μέγεθος κάθε κόμβου ανάλογα με το πλήθος των παιδιών του (**Node4, Node16, Node48, Node256**). Προσφέρει $O(k)$ αναζήτηση (όπου $k$ το μήκος του κλειδιού, ανεξάρτητα από το αν έχεις 1.000 ή 100.000.000 εγγραφές). _(Χρησιμοποιείται σε DuckDB και HyPer)._
+
+### 4. Transparent Page Encryption (Encryption-at-Rest) στο Buffer Pool
+
+- **Τι λύνει:** Αν κάποιος κλέψει τα αρχεία `.bpt` ή τα SSTables από τον δίσκο, μπορεί να διαβάσει τα δεδομένα σε plaintext.
+- **Πώς δουλεύει:** Κρυπτογράφηση/αποκρυπτογράφηση **AES-256-GCM ανά σελίδα (4KB)** ακριβώς στο σύνορο ανάμεσα στον `BufferPoolManager` και τον δίσκο (με μοναδικό IV ανά `pageId` και authentication tag), ώστε η RAM και το Wasm να βλέπουν κανονικά τις σελίδες, αλλά ο δίσκος να περιέχει μόνο κρυπτογραφημένα bytes.
+
+---
+
+Ναι — υπάρχουν ακόμη **4 πολύ στοχευμένα κομμάτια** από τα «ενδότερα» σύγχρονων βάσεων (PostgreSQL, RocksDB, SQL Server) που αναβαθμίζουν απευθείας μηχανισμούς που ήδη έχεις φτιάξει:
+
+### 1. Scan-Resistant Buffer Pool (LRU-K ή S3-FIFO)
+
+- **Τι λύνει:** Το κλασικό **LRU** που έχεις στον Buffer Pool έχει ένα διάσημο ελάττωμα (_Sequential Scan Pollution_): αν τρέξει ένα `PrefixScan` σε μεγάλο πίνακα, οι σελίδες που διαβάζονται μία φορά «πετάνε έξω» από τη RAM τις πραγματικά «ζεστές» σελίδες (π.χ. τη ρίζα του B+ Tree).
+- **Πώς δουλεύει:** Το **LRU-K** (PostgreSQL / SQL Server) μετράει το χρόνο της $K$-οστής τελευταίας πρόσβασης, ενώ το σύγχρονο **S3-FIFO** χωρίζει τη μνήμη σε 2 μικρές FIFO ουρές (probation + main) + ghost queue, εξαλείφοντας το scan pollution με ελάχιστο κώδικα.
+
+### 2. Cuckoo Filters & Xor Filters στο Wasm (Εξέλιξη των Bloom Filters)
+
+- **Τι λύνει:** Τα **Bloom Filters** που ήδη έχεις στο Wasm δεν υποστηρίζουν διαγραφές (`delete`) και καταναλώνουν ~10 bits/κλειδί για 1% false positives.
+- **Πώς δουλεύει:**
+- **Cuckoo Filter:** Κρατάει μικρά _fingerprints_ σε 2 πιθανά buckets (με cuckoo kicking) και υποστηρίζει κανονικά **`DELETE`**!
+- **Xor / Binary Fuse Filter:** (Χρησιμοποιείται στο **RocksDB**) Καταλαμβάνει **~30% λιγότερη μνήμη** από τα Bloom Filters για στατικά SSTables και ελέγχει ύπαρξη με 3 απλά `XOR` στο Wasm.
+
+### 3. Binary Document Format (JSONB) & Path Extractor στο Wasm
+
+- **Τι λύνει:** Στα `LSMTreeDB` και `BPlusTree` αποθηκεύουμε τις εγγραφές ως κείμενο JSON (`JSON.stringify` / `JSON.parse`), το οποίο είναι αργό όταν θέλεις να διαβάσεις μόνο 1 πεδίο (π.χ. `$.user.city`) μέσα σε ένα μεγάλο έγγραφο.
+- **Πώς δουλεύει:** Όπως το **`JSONB` της PostgreSQL** ή το **`BSON` της MongoDB**, το έγγραφο αποθηκεύεται σε δυαδική μορφή με πίνακα offsets στην αρχή. Το Wasm πηδάει κατευθείαν στο ζητούμενο πεδίο σε $O(1)$ / $O(\log K)$ χωρίς να κάνει parse ολόκληρο το JSON.
+
+### 4. Serializable Snapshot Isolation (SSI) — Προστασία από Write Skew
+
+- **Τι λύνει:** Το **MVCC** (Snapshot Isolation) που έχεις ήδη αποτρέπει τα dirty/non-repeatable reads, αλλά επιτρέπει τη διάσημη ανωμαλία **Write Skew** (π.χ. 2 γιατροί βλέπουν ταυτόχρονα ότι υπάρχουν 2 εφημερεύοντες και παραιτούνται και οι δύο από τη βάρδια, αφήνοντας 0!).
+- **Πώς δουλεύει:** Όπως στην **PostgreSQL**, παρακολουθεί τις εξαρτήσεις ανάγνωσης-εγγραφής (_rw-antidependencies_ μέσω SIREAD locks) και εντοπίζει επικίνδυνες δομές (_dangerous structures_) κάνοντας abort τη μία συναλλαγή, πετυχαίνοντας πλήρη **Serializability** χωρίς να μπλοκάρει τους readers.
 
 ---
 
