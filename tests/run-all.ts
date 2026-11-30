@@ -43,6 +43,7 @@ const TESTS = [
   "tests/test-page-encryption.ts",
   "tests/test-s3fifo.ts",
   "tests/test-filters.ts",
+  "tests/test-ssi.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος

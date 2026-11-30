@@ -27,8 +27,7 @@ export interface SyncReport {
 export class WasmMerkleTree {
   readonly numBuckets: number;
   private readonly maxStrBytes: number;
-  private readonly treeView: Uint32Array;
-  private readonly strView: Uint8Array;
+  private treeSnapshot: Uint32Array;
 
   // Αντιστοίχιση bucketId -> Map<key, value> ώστε να ξέρουμε ποια κλειδιά
   // ανήκουν σε ένα bucket όταν εντοπιστεί διαφορά.
@@ -42,30 +41,32 @@ export class WasmMerkleTree {
     }
     this.numBuckets = numBuckets;
     this.maxStrBytes = maxStrBytes;
-
-    const ptrs = merkleInit(numBuckets, maxStrBytes);
-    // 2 * numBuckets κόμβοι * 2 u32 words (64-bit έκαστος)
-    this.treeView = new Uint32Array(memory.buffer, ptrs[0], numBuckets * 4);
-    this.strView = new Uint8Array(memory.buffer, ptrs[1], maxStrBytes);
+    this.treeSnapshot = new Uint32Array(numBuckets * 4);
     this.buckets = Array.from({ length: numBuckets }, () => new Map());
   }
 
-  private hashStringWasm(text: string): number {
+  private hashStringWasm(text: string, strPtr: number): number {
     const encoded = Buffer.from(text, "utf8");
     const len = Math.min(encoded.length, this.maxStrBytes);
-    this.strView.set(encoded.subarray(0, len));
+    // Φρέσκο view πάνω στο τρέχον memory.buffer (ασφαλές σε memory.grow())
+    new Uint8Array(memory.buffer, strPtr, len).set(encoded.subarray(0, len));
+
     return merkleHashScratch(len) >>> 0;
   }
 
   /** Χτίζει το Merkle Tree από όλα τα (key, value) ζεύγη του replica */
   buildFromEntries(entries: Iterable<[string, string]>): void {
+    const ptrs = merkleInit(this.numBuckets, this.maxStrBytes);
+    const treePtr = ptrs[0];
+    const strPtr = ptrs[1];
+
     merkleReset(this.numBuckets);
     this.buckets = Array.from({ length: this.numBuckets }, () => new Map());
 
     const mask = this.numBuckets - 1;
     for (const [key, val] of entries) {
-      const kHash = this.hashStringWasm(key);
-      const vHash = this.hashStringWasm(val);
+      const kHash = this.hashStringWasm(key, strPtr);
+      const vHash = this.hashStringWasm(val, strPtr);
       merkleInsertEntry(this.numBuckets, kHash, vHash);
 
       const bucketId = kHash & mask;
@@ -73,12 +74,19 @@ export class WasmMerkleTree {
     }
 
     merkleBuildTree(this.numBuckets);
+
+    // Ανεξάρτητο JS αντίγραφο του δέντρου ώστε επόμενα build/memory.grow να μην το αλλοιώνουν
+    this.treeSnapshot = new Uint32Array(
+      memory.buffer,
+      treePtr,
+      this.numBuckets * 4,
+    ).slice();
   }
 
   /** Επιστρέφει το 64-bit hex hash οποιασδήποτε θέσης του δέντρου (1 = Root) */
   getNodeHash(nodeIdx: number): string {
-    const lo = this.treeView[nodeIdx * 2] >>> 0;
-    const hi = this.treeView[nodeIdx * 2 + 1] >>> 0;
+    const lo = this.treeSnapshot[nodeIdx * 2] >>> 0;
+    const hi = this.treeSnapshot[nodeIdx * 2 + 1] >>> 0;
     return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
   }
 

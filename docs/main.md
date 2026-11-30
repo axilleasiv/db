@@ -742,6 +742,24 @@ $$\tilde{d}(q, x_i)^2 = \sum_{m=0}^{M-1} \text{LUT}[m, \text{code}_{i, m}]$$
 
 ---
 
+Το **Snapshot Isolation (SI)** αποτρέπει τα _Dirty Reads_, τα _Non-Repeatable Reads_ και τα _Lost Updates_, επιτρέποντας στις αναγνώσεις να μη μπλοκάρονται ποτέ από τις εγγραφές. Όμως, όπως απέδειξαν οι Cahill et al. (SIGMOD '08 — ο αλγόριθμος πίσω από το **`SERIALIZABLE`** επίπεδο απομόνωσης της **PostgreSQL**), το SI **δεν εγγυάται serializability** όταν δύο παράλληλες συναλλαγές διαβάζουν ένα κοινό σύνολο δεδομένων και γράφουν σε **διαφορετικά** αντικείμενα (**Write Skew**).
+
+Το κλασικό παράδειγμα **εφημερίας γιατρών**: Υπάρχει κανόνας ασφαλείας ότι σε κάθε βάρδια πρέπει να βρίσκονται **τουλάχιστον 2 γιατροί σε εφημερία**. Τη στιγμή που είναι 2 γιατροί (`Dr. Αλέξης`, `Dr. Μαρία`), ξεκινούν ταυτόχρονα δύο συναλλαγές `T1` και `T2`:
+
+- Και οι δύο διαβάζουν το ίδιο snapshot (`count = 2` on-call).
+- Η `T1` βγάζει τον `Dr. Αλέξη` εκτός εφημερίας (`onCall = false`).
+- Η `T2` βγάζει τη `Dr. Μαρία` εκτός εφημερίας (`onCall = false`).
+- Στο απλό Snapshot Isolation και οι δύο κάνουν επιτυχές `COMMIT`, παραβιάζοντας τον κανόνα (`0` γιατροί σε εφημερία — καμία σειριακή εκτέλεση `T1 → T2` ή `T2 → T1` δεν θα μπορούσε ποτέ να συμβεί έτσι!).
+
+### Πώς το λύνει το SSI (Read-Only Optimization + Dangerous Structures)
+
+1. **Read-Only Transactions (`SET TRANSACTION READ ONLY`):** Συναλλαγές που δεν γράφουν ποτέ εκτελούνται σε καθαρό snapshot χωρίς να καταγράφουν read-locks ή να συμμετέχουν σε ανίχνευση κύκλων — μηδενικό overhead στα αναλυτικά reads.
+2. **SIREAD Locks & Κύκλοι `rw`-antidependency (`T1 -rw-> T2 -rw-> T3`):**
+
+- `T1 -rw-> T2` σημαίνει ότι η `T1` διάβασε μια έκδοση μιας γραμμής που η `T2` τροποποίησε/διέγραψε/έγραψε **μετά** την έναρξη του snapshot της `T1` (η `T1` _θα έπρεπε_ να έχει δει την αλλαγή της `T2` αν προηγούνταν, ή η `T2` να προηγείται χρονικά).
+- Η επικίνδυνη δομή (**Dangerous Structure**) εμφανίζεται όταν μια συναλλαγή `T` έχει **και εισερχόμενο `rw`-τόξο (`inConflict`) και εξερχόμενο `rw`-τόξο (`outConflict`)**.
+- **Commit-Time Check:** Όταν μια συναλλαγή `T` ζητά `COMMIT` και ανήκει σε επικίνδυνη δομή (με ενεργούς ή ήδη δεσμευμένους γείτονες στον κύκλο), ο συντονιστής ακυρώνει την `T` με **`SerializationFailure`**, αναγκάζοντας την εφαρμογή να κάνει retry πάνω στο ενημερωμένο snapshot!
+
 ---
 
 ---
@@ -753,8 +771,10 @@ $$\tilde{d}(q, x_i)^2 = \sum_{m=0}^{M-1} \text{LUT}[m, \text{code}_{i, m}]$$
 - Scan-Resistant Buffer Pool (S3-FIFO vs LRU Benchmark)
 - Ενοποίηση όλων των νέων Tests & Wasm Benchmarks
 - Binary JSONB Format & O(1) Path Extractor στο Wasm
+-
 - Cost-Based Query Optimizer (Join Ordering & Histograms)
 - Vectorized Columnar Execution & Late Materialization στο Wasm
+- Raft Consensus Log Replication & Leader Election
 
 Έχετε ήδη καλύψει σχεδόν όλο το φάσμα μιας σύγχρονης βάσης δεδομένων (Storage Engines, Distributed Consensus, Transactions/Recovery, Vector/Hybrid Search, SQL Compiler & Vectorized Execution).
 
@@ -875,7 +895,7 @@ $$\tilde{d}(q, x_i)^2 = \sum_{m=0}^{M-1} \text{LUT}[m, \text{code}_{i, m}]$$
 - **Τι λύνει:** Στα `LSMTreeDB` και `BPlusTree` αποθηκεύουμε τις εγγραφές ως κείμενο JSON (`JSON.stringify` / `JSON.parse`), το οποίο είναι αργό όταν θέλεις να διαβάσεις μόνο 1 πεδίο (π.χ. `$.user.city`) μέσα σε ένα μεγάλο έγγραφο.
 - **Πώς δουλεύει:** Όπως το **`JSONB` της PostgreSQL** ή το **`BSON` της MongoDB**, το έγγραφο αποθηκεύεται σε δυαδική μορφή με πίνακα offsets στην αρχή. Το Wasm πηδάει κατευθείαν στο ζητούμενο πεδίο σε $O(1)$ / $O(\log K)$ χωρίς να κάνει parse ολόκληρο το JSON.
 
-### 4. Serializable Snapshot Isolation (SSI) — Προστασία από Write Skew
+### 4. Serializable Snapshot Isolation (SSI) — Προστασία από Write Skew(DONE)
 
 - **Τι λύνει:** Το **MVCC** (Snapshot Isolation) που έχεις ήδη αποτρέπει τα dirty/non-repeatable reads, αλλά επιτρέπει τη διάσημη ανωμαλία **Write Skew** (π.χ. 2 γιατροί βλέπουν ταυτόχρονα ότι υπάρχουν 2 εφημερεύοντες και παραιτούνται και οι δύο από τη βάρδια, αφήνοντας 0!).
 - **Πώς δουλεύει:** Όπως στην **PostgreSQL**, παρακολουθεί τις εξαρτήσεις ανάγνωσης-εγγραφής (_rw-antidependencies_ μέσω SIREAD locks) και εντοπίζει επικίνδυνες δομές (_dangerous structures_) κάνοντας abort τη μία συναλλαγή, πετυχαίνοντας πλήρη **Serializability** χωρίς να μπλοκάρει τους readers.
