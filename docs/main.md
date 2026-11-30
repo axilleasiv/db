@@ -591,6 +591,20 @@ export function vecSumSelectedF64(
 
 ---
 
+Στις αναλυτικές μηχανές και τις μηχανές αναζήτησης (**ClickHouse, Apache Lucene/Elasticsearch, Apache Druid, DuckDB**), όταν ένα ερώτημα συνδυάζει πολλαπλά φίλτρα (`WHERE (city = 'Αθήνα' OR city = 'Λάρισα') AND tier = 'PRO' AND status = 'PAID' AND NOT fraud = 1`), η βάση δεν σαρώνει γραμμές. Αντί γι' αυτό, συνδυάζει **Roaring Bitmaps** στη μνήμη με εντολές **SIMD**.
+
+Τα κλασικά ασυμπίεστα bitmaps σπαταλούν μνήμη όταν μια τιμή είναι σπάνια (π.χ. 50 εγγραφές μέσα σε 50.000.000 IDs), ενώ οι λίστες ακεραίων γίνονται αργές όταν μια τιμή είναι συχνή. Τα **Roaring Bitmaps** λύνουν και τα δύο προβλήματα χωρίζοντας τον χώρο των 32-bit ακεραίων σε **blocks (chunks) των $2^{16} = 65.536$ τιμών** με βάση τα 16 υψηλότερα bits (`hi = x >>> 16`):
+
+1. **Array Container (`cardinality <= 4096`):** Αποθηκεύει τα 16 χαμηλότερα bits (`lo = x & 0xFFFF`) σε έναν δυναμικό ταξινομημένο πίνακα `u16` (έως 8 KB). Ιδανικό για αραιές (sparse) τιμές.
+2. **Bitset Container (`cardinality > 4096`):** Μόλις ένα chunk ξεπεράσει τα 4.096 στοιχεία, **αναβαθμίζεται αυτόματα (Promote)** σε σταθερό bitset 65.536 bits (**8 KB** = 512 καταχωρητές SIMD `v128`). Αν μετά από ένα `AND` ή `ANDNOT` τα στοιχεία πέσουν ξανά $\le 4096$, **υποβιβάζεται αυτόματα (Demote)** πίσω σε Array Container!
+3. **Hardware Acceleration στο Wasm:**
+
+- **Bitset $\cap / \cup / \setminus$ Bitset:** 512 εντολές **`v128.and` / `v128.or**` επεξεργάζονται 65.536 γραμμές μέσα σε νανοδευτερόλεπτα.
+- **Cardinality (`COUNT(*)`):** Εγγενής εντολή επεξεργαστή **`i64.popcnt`**.
+- **Εξαγωγή Row IDs:** Σάρωση μόνο των αναμμένων bits με **`i64.ctz`** (`w &= w - 1`).
+
+---
+
 ---
 
 =============================================
@@ -654,7 +668,7 @@ export function vecSumSelectedF64(
 
 Υπάρχουν ακόμη **4 εξαιρετικά ενδιαφέροντα κομμάτια** από τον κόσμο των σύγχρονων βάσεων δεδομένων (ClickHouse, PostgreSQL, Lucene, Cassandra) που δεν έχουμε αναφέρει ακόμα και κουμπώνουν πολύ ωραία πάνω σε όσα έχεις ήδη χτίσει:
 
-### 1. Roaring Bitmaps στο Wasm (Fast Multi-Column Filtering)
+### 1. Roaring Bitmaps στο Wasm (Fast Multi-Column Filtering)(DONE)
 
 - **Τι λύνει:** Όταν έχεις ένα SQL ερώτημα με πολλά φίλτρα (`WHERE city = 'Αθήνα' AND active = true AND tier = 'PRO'`), αντί να σαρώνεις γραμμές, η βάση κρατάει ένα συμπιεσμένο **Bitmap Index** ανά τιμή και κάνει απλά **`AND` / `OR` bitwise operations** στο Wasm.
 - **Γιατί είναι ξεχωριστό:** Τα **Roaring Bitmaps** χωρίζουν τα 32-bit IDs σε blocks των 65.536 και διαλέγουν δυναμικά ανάμεσα σε sorted array (για αραιά δεδομένα) ή bitset (για πυκνά). Είναι το μυστικό πίσω από την ταχύτητα των **Apache Lucene, ClickHouse, Druid και Pinot**.

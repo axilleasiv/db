@@ -136,3 +136,21 @@ export {
   graphKHopCount,
   graphPageRank,
 } from "./graph";
+
+export {
+  roaringInitArena,
+  roaringResetArena,
+  roaringAllocAligned,
+  roaringCreate,
+  roaringAdd,
+  roaringAddMany,
+  roaringContains,
+  roaringCardinality,
+  roaringByteSize,
+  roaringContainerStats,
+  roaringToArray,
+  roaringAnd,
+  roaringAndCount,
+  roaringOr,
+  roaringAndNot,
+} from "./roaring";
