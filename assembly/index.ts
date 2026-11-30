@@ -72,3 +72,17 @@ export {
   crdtRleContains,
   crdtRleCardinality,
 } from "./crdt";
+
+export {
+  compInitArena,
+  compResetArena,
+  compAllocAligned,
+  compRleEncodeI32,
+  compRleDecodeSimdI32,
+  compRleCountEqualsI32,
+  compMaxBitWidthU32,
+  compBitPackU32,
+  compBitUnpackU32,
+  compDeltaBitPackEncodeI32,
+  compDeltaBitPackDecodeI32,
+} from "./compression";

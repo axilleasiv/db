@@ -26,6 +26,7 @@ const TESTS = [
   "tests/test-crdt.ts",
   "tests/test-merkle.ts",
   "tests/test-wasm-crdt.ts",
+  "tests/test-compression.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
