@@ -512,10 +512,20 @@ export function vecSumSelectedF64(
 
 ---
 
+Συστήματα όπως τα **Automerge**, **Yjs** και **Loro** εγκαταλείπουν πλήρως τα αντικείμενα σωρού της JavaScript (`Map`, `Set`, strings ανά tag) και μεταφέρουν την κατάσταση των CRDTs στη γραμμική μνήμη του WebAssembly χρησιμοποιώντας **δύο βασικές τεχνικές**:
+
+1. **SIMD Vectorized State Merge (`WasmSimdPNCounter`):** Αντί για hash map lookups ανά κόμβο, οι μετρητές χιλιάδων edge κόμβων αποθηκεύονται σε ευθυγραμμισμένους πίνακες `Int32Array` μέσα σε ένα Wasm Bump Arena. Το `merge()` εκτελεί την εντολή **`i32x4.max_s`**, συγχωνεύοντας **4 κόμβους ανά κύκλο ρολογιού**, ενώ το `value()` αθροίζει τις διαφορές με SIMD καταχωρητές (`i32x4.sub`, `i32x4.add`, `i32x4.extract_lane`).
+2. **Run-Length Encoded (RLE) Tombstone / Causal Sets (`WasmRleTombstoneSet`):** Σε έναν συνεργατικό κειμενογράφο ή ένα μεγάλο `OR-Set`, όταν διαγράφονται 250.000 διαδοχικά στοιχεία, ένα απλό `Set` κρατάει 250.000 strings (~18 MB RAM). Με **RLE Interval Encoding**, οι διαδοχικές ή επικαλυπτόμενες διαγραφές συμπτύσσονται αυτόματα σε διαστήματα `[start, end)` των 8 bytes — ρίχνοντας τη μνήμη σε **μερικά Kilobytes** και μετατρέποντας το `merge()` σε γραμμική σάρωση δύο δεικτών ($O(R_A + R_B)$) και το `has(seq)` σε δυαδική αναζήτηση ($O(\log R)$).
+
+---
+
+---
+
 =============================================
 
 - HyperLogLog & Count-Min Sketch στο Wasm
 - Roaring Bitmaps στο Wasm (AND/OR Bitmap Indexes)
+- Scan-Resistant Buffer Pool (S3-FIFO vs LRU Benchmark)
 - Ενοποίηση όλων των νέων Tests & Wasm Benchmarks
 
 Έχετε ήδη καλύψει σχεδόν όλο το φάσμα μιας σύγχρονης βάσης δεδομένων (Storage Engines, Distributed Consensus, Transactions/Recovery, Vector/Hybrid Search, SQL Compiler & Vectorized Execution).

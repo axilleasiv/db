@@ -61,3 +61,14 @@ export {
   merkleInsertEntry,
   merkleBuildTree,
 } from "./merkle";
+
+export {
+  crdtInitArena,
+  crdtAllocAligned,
+  crdtPnMergeSimd,
+  crdtPnValueSimd,
+  crdtRleMerge,
+  crdtRleAddRange,
+  crdtRleContains,
+  crdtRleCardinality,
+} from "./crdt";
