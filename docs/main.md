@@ -537,6 +537,14 @@ export function vecSumSelectedF64(
 
 ---
 
+Οι βάσεις χρονοσειρών (**InfluxDB, Prometheus TSDB, TimescaleDB, QuestDB**) βασίζονται στον αλγόριθμο **Gorilla** της Meta (VLDB 2015), ο οποίος εκμεταλλεύεται δύο βασικά χαρακτηριστικά των μετρικών (sensors, CPU, χρηματιστηριακές τιμές) για να ρίξει το μέγεθος κάθε σημείου `(timestamp, float64)` από **16 bytes σε ~1.3–2.0 bytes** χωρίς καμία απώλεια ακρίβειας:
+
+1. **Delta-of-Delta για Timestamps:** Επειδή οι μετρήσεις έρχονται σε σχεδόν σταθερά διαστήματα (π.χ. ανά 10s ή 60s), η διαφορά των διαφορών $D = (t_i - t_{i-1}) - (t_{i-1} - t_{i-2})$ είναι τις περισσότερες φορές **`0`** (αποθηκεύεται σε **1 bit!**) ή πολύ μικρή λόγω jitter (`[-63, 64]` → **9 bits**).
+2. **XOR IEEE-754 Float64 με Hardware `i64.clz` / `i64.ctz`:** Κάθε νέα `f64` τιμή γίνεται `XOR` σε επίπεδο 64-bit με την προηγούμενη (`reinterpret<u64>`). Αν δεν άλλαξε, γράφεται **1 bit (`0`)**. Αν άλλαξε ελάχιστα (π.χ. θερμοκρασία `24.50` → `24.55`), τα πρώτα bits (πρόσημο + εκθέτης) και τα τελευταία bits είναι μηδενικά· το Wasm μετράει τα leading/trailing zeros με τις εγγενείς εντολές CPU **`i64.clz`** και **`i64.ctz`** και αποθηκεύει μόνο τα ενεργά ενδιάμεσα bits.
+3. **Zone-Mapped Chunks & Streaming Time-Buckets:** Τα δεδομένα χωρίζονται σε Gorilla Chunks με `[minTs, maxTs]` metadata (ώστε τα ερωτήματα να προσπερνούν ολόκληρα chunks σε $O(1)$), ενώ τα **Time-Window Rollups** (`AVG`, `MIN`, `MAX` ανά λεπτό) εκτελούνται απευθείας πάνω στο συμπιεσμένο bitstream στη μνήμη του Wasm χωρίς ενδιάμεσους πίνακες!
+
+---
+
 ---
 
 =============================================
@@ -560,12 +568,12 @@ export function vecSumSelectedF64(
 - **Τι είναι:** Μέχρι τώρα η βάση μιλάει μόνο μέσω Node.js API ή HTTP JSON. Οι πραγματικές βάσεις χρησιμοποιούν δυαδικά ή ελαφριά TCP πρωτόκολλα.
 - **Τι χτίζουμε:** Έναν TCP server (`node:net`) που υλοποιεί το πρωτόκολλο **RESP** (του Redis) πάνω από το `LSMTreeDB` / `WasmBPlusTree`, ώστε να μπορείς να συνδεθείς στη βάση σου απευθείας από το terminal με **`redis-cli`** (`SET`, `GET`, `SCAN`, `DEL`)!
 
-### 3. Time-Series Storage Engine (Gorilla Compression στο Wasm)
+### 3. Time-Series Storage Engine (Gorilla Compression στο Wasm)(DONE)
 
 - **Τι είναι:** Εξειδικευμένη μηχανή για metrics, sensors και οικονομικά δεδομένα (όπως InfluxDB / TimescaleDB).
 - **Τι χτίζουμε:** **Delta-of-Delta** συμπίεση για timestamps και **XOR Float64** συμπίεση (αλγόριθμος Gorilla της Meta) στο Wasm, μαζί με γρήγορα time-window aggregations (π.χ. μέσος όρος ανά λεπτό).
 
-### 4. Deadlock Detection (Wait-For Graph) & 2PL Locking
+### 4. Deadlock Detection (Wait-For Graph) & 2PL Locking(DONE)
 
 - **Τι είναι:** Στο 2PC είδαμε lock conflicts με άμεσο abort. Στις κλασικές SQL βάσεις (PostgreSQL, MySQL), οι συναλλαγές περιμένουν η μία την άλλη (Two-Phase Locking) και ένας **Deadlock Detector** ψάχνει για κύκλους στον γράφο αναμονής (_Wait-For Graph_) ώστε να «σκοτώσει» τη νεότερη συναλλαγή.
 

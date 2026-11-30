@@ -86,3 +86,14 @@ export {
   compDeltaBitPackEncodeI32,
   compDeltaBitPackDecodeI32,
 } from "./compression";
+
+export {
+  tsInitArena,
+  tsResetArena,
+  tsAllocAligned,
+  gorillaEncodeBlock,
+  gorillaDecodeBlock,
+  gorillaAccumulateRangeAgg,
+  gorillaInitBuckets,
+  gorillaAccumulateBuckets,
+} from "./gorilla";
