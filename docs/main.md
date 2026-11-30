@@ -527,6 +527,16 @@ export function vecSumSelectedF64(
 
 ---
 
+Το πρωτόκολλο **RESP2 (REdis Serialization Protocol)** τρέχει απευθείας πάνω σε ακατέργαστα **TCP sockets (`node:net`)** και είναι σχεδιασμένο για ελάχιστο κόστος parsing και **Pipelining** (αποστολή δεκάδων εντολών σε ένα μόνο TCP πακέτο χωρίς αναμονή round-trip).
+
+Για να δουλεύει σωστά σε πραγματικές συνθήκες δικτύου (και με το επίσημο **`redis-cli`**), ο parser πρέπει να λύνει 3 κλασικές παγίδες του TCP:
+
+1. **Binary-safe UTF-8 μήκη:** Το `$10\r\nΑθήνα\r\n` μετράει **bytes** (`Buffer.byteLength`), όχι χαρακτήρες JavaScript (`"Αθήνα".length === 5`).
+2. **TCP Fragmentation:** Ένα μεγάλο `SET` μπορεί να φτάσει κομμένο σε 2 ή 3 ξεχωριστά `data` events — ο parser κρατάει τα ημιτελή frames μέχρι να συμπληρωθούν όλα τα bytes.
+3. **TCP Pipelining:** Ένα μόνο `data` event μπορεί να περιέχει 500 εντολές μαζί — ο server τις αποδίδει σειριακά ανά σύνδεση και στέλνει απαντήσεις με την ακριβή σειρά.
+
+---
+
 ---
 
 =============================================
@@ -540,12 +550,12 @@ export function vecSumSelectedF64(
 
 Αν θέλεις να πας το project ένα βήμα πιο πέρα, υπάρχουν **4 πολύ δυνατές προσθήκες** που ταιριάζουν ιδανικά στην υβριδική αρχιτεκτονική **Wasm + TypeScript**:
 
-### 1. Columnar Compression στο Wasm (RLE, Delta & Bit-Packing)
+### 1. Columnar Compression στο Wasm (RLE, Delta & Bit-Packing)(DONE)
 
 - **Τι είναι:** Ο λόγος που συστήματα όπως η DuckDB, η ClickHouse και το Apache Parquet συμπιέζουν gigabytes δεδομένων σε λίγα megabytes και διαβάζουν πιο γρήγορα από τον δίσκο.
 - **Τι χτίζουμε:** Αλγόριθμους **Delta Encoding** (για timestamps/IDs), **Run-Length Encoding (RLE)** (για επαναλαμβανόμενες τιμές π.χ. `cityId`) και **Bit-Packing** σε AssemblyScript/Wasm, με benchmark συμπίεσης και ταχύτητας αποσυμπίεσης.
 
-### 2. Πραγματικό Network Wire Protocol (TCP / Redis RESP)
+### 2. Πραγματικό Network Wire Protocol (TCP / Redis RESP)(DONE)
 
 - **Τι είναι:** Μέχρι τώρα η βάση μιλάει μόνο μέσω Node.js API ή HTTP JSON. Οι πραγματικές βάσεις χρησιμοποιούν δυαδικά ή ελαφριά TCP πρωτόκολλα.
 - **Τι χτίζουμε:** Έναν TCP server (`node:net`) που υλοποιεί το πρωτόκολλο **RESP** (του Redis) πάνω από το `LSMTreeDB` / `WasmBPlusTree`, ώστε να μπορείς να συνδεθείς στη βάση σου απευθείας από το terminal με **`redis-cli`** (`SET`, `GET`, `SCAN`, `DEL`)!
@@ -563,7 +573,7 @@ export function vecSumSelectedF64(
 
 Ναι — υπάρχουν **4 εντελώς διαφορετικές κατηγορίες** από τις συνηθισμένες (που χρησιμοποιούνται σε production βάσεις όπως Redis, Cassandra, PostGIS και Neo4j) και ταιριάζουν γάντι στο Wasm + TypeScript setup σου:
 
-### 1. Merkle Trees (Anti-Entropy Sync μεταξύ Replicas)
+### 1. Merkle Trees (Anti-Entropy Sync μεταξύ Replicas)(DONE)
 
 - **Τι λύνει:** Έχεις ήδη Dynamo Quorum και Vector Clocks, αλλά πώς εντοπίζουν δύο shards ποια ακριβώς κλειδιά τους διαφέρουν μετά από ένα μεγάλο network partition, **χωρίς** να στείλουν εκατομμύρια εγγραφές στο δίκτυο;
 - **Πώς δουλεύει:** Κάθε κόμβος χτίζει ένα δέντρο από hashes (χρησιμοποιώντας τα `FNV-1a` / `MurmurHash3` του Wasm σου). Αν τα root hashes ταυτίζονται, οι κόμβοι είναι 100% συγχρονισμένοι. Αν διαφέρουν, κατεβαίνουν μόνο στα κλαδιά που διαφέρουν ($O(\log N)$ bandwidth). _(Χρησιμοποιείται σε DynamoDB, Cassandra, Riak)._

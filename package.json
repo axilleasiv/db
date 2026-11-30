@@ -13,7 +13,8 @@
     "start": "node host/index.ts",
     "start:tsx": "tsx host/index.ts",
     "build:wasm": "asc assembly/index.ts --config asconfig.json --target release",
-    "dev": "npm run build:wasm && npm start"
+    "dev": "npm run build:wasm && npm start",
+    "resp": "node host/resp.ts"
   },
   "keywords": [],
   "author": "",
