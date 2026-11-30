@@ -545,6 +545,20 @@ export function vecSumSelectedF64(
 
 ---
 
+Στις κλασικές σχεσιακές βάσεις (**PostgreSQL, MySQL/InnoDB, SQL Server**), η απομόνωση συναλλαγών βασίζεται στο **Strict Two-Phase Locking (Strict 2PL)**:
+
+1. **Φάση Ανάπτυξης (Growing Phase):** Κάθε συναλλαγή ζητά **Shared (`S`)** κλειδώματα πριν διαβάσει και **Exclusive (`X`)** κλειδώματα πριν γράψει (ή κάνει **Lock Upgrade `S → X**` αν διάβασε πρώτα το κλειδί και μετά αποφάσισε να το ενημερώσει).
+2. **Φάση Συρρίκνωσης (Shrinking Phase):** Όλα τα κλειδώματα κρατούνται αυστηρά **μέχρι το `COMMIT` ή το `ABORT**`, αποτρέποντας τα dirty reads και τα cascading aborts.
+3. **Wait-For Graph & Deadlock Detection:** Επειδή οι συναλλαγές περιμένουν σε ουρές αντί να αποτυγχάνουν αμέσως, μπορεί να σχηματιστεί κύκλος αναμονής (π.χ. $T_1 \to T_2 \to T_1$). Ο `LockManager` κατασκευάζει δυναμικά τον κατευθυνόμενο γράφο αναμονής (**Wait-For Graph**), εντοπίζει κύκλους με **DFS (3-color marking)** και επιλέγει ως θύμα τη **νεότερη συναλλαγή (Youngest-Victim policy)** ώστε οι παλαιότερες συναλλαγές να μην παθαίνουν starvation, κάνοντας αυτόματο rollback μέσω του **Undo Log** της.
+
+| Κρατούμενο Lock ╲ Νέο Αίτημα | Shared (`S`)                | Exclusive (`X`)                                                   |
+| ---------------------------- | --------------------------- | ----------------------------------------------------------------- |
+| **Κανένα**                   | ✅ Άμεση αποδοχή            | ✅ Άμεση αποδοχή                                                  |
+| **Shared (`S`)**             | ✅ Συμβατό (πολλοί readers) | ⏳ Αναμονή _(εκτός αν είμαστε ο μοναδικός `S` holder → Upgrade!)_ |
+| **Exclusive (`X`)**          | ⏳ Αναμονή                  | ⏳ Αναμονή                                                        |
+
+---
+
 ---
 
 =============================================
@@ -586,7 +600,7 @@ export function vecSumSelectedF64(
 - **Τι λύνει:** Έχεις ήδη Dynamo Quorum και Vector Clocks, αλλά πώς εντοπίζουν δύο shards ποια ακριβώς κλειδιά τους διαφέρουν μετά από ένα μεγάλο network partition, **χωρίς** να στείλουν εκατομμύρια εγγραφές στο δίκτυο;
 - **Πώς δουλεύει:** Κάθε κόμβος χτίζει ένα δέντρο από hashes (χρησιμοποιώντας τα `FNV-1a` / `MurmurHash3` του Wasm σου). Αν τα root hashes ταυτίζονται, οι κόμβοι είναι 100% συγχρονισμένοι. Αν διαφέρουν, κατεβαίνουν μόνο στα κλαδιά που διαφέρουν ($O(\log N)$ bandwidth). _(Χρησιμοποιείται σε DynamoDB, Cassandra, Riak)._
 
-### 2. Probabilistic Data Structures στο Wasm (HyperLogLog & Count-Min Sketch)
+### 2. Probabilistic Data Structures στο Wasm (HyperLogLog & Count-Min Sketch)(DONE)
 
 - **Τι λύνει:** Πώς υπολογίζει μια βάση `SELECT COUNT(DISTINCT user_id)` πάνω σε 100 εκατομμύρια γραμμές χρησιμοποιώντας μόλις **12 KB RAM** (αντί για gigabytes), ή πώς εκτιμά ο Query Optimizer τα πιο συχνά κλειδιά (_heavy hitters_);
 - **Πώς δουλεύει:**

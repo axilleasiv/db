@@ -28,6 +28,8 @@ const TESTS = [
   "tests/test-wasm-crdt.ts",
   "tests/test-compression.ts",
   "tests/test-resp.ts",
+  "tests/test-timeseries.ts",
+  "tests/test-2pl-deadlock.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
