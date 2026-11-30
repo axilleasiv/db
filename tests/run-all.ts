@@ -31,6 +31,7 @@ const TESTS = [
   "tests/test-timeseries.ts",
   "tests/test-2pl-deadlock.ts",
   "tests/test-sketches.ts",
+  "tests/test-spatial.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -47,6 +48,7 @@ const TEMP_DIRS = [
   "sql-test-data",
   "recovery-test-data",
   "merkle-test-data",
+  "spatial-test-data",
 ];
 
 async function runAll() {

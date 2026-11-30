@@ -114,3 +114,14 @@ export {
   cmsEstimateBytes,
   cmsMergeSimd,
 } from "./sketches";
+
+export {
+  geoInitArena,
+  geoResetArena,
+  geoAllocAligned,
+  geohashEncode,
+  geohashDecode,
+  geohashNeighbors,
+  geoHaversineMeters,
+  geoFilterRadiusBatch,
+} from "./geohash";
