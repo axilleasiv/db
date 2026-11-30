@@ -40,6 +40,9 @@ const TESTS = [
   "tests/test-pq.ts",
   "tests/test-swim-gossip.ts",
   "tests/test-art.ts",
+  "tests/test-page-encryption.ts",
+  "tests/test-s3fifo.ts",
+  "tests/test-filters.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -58,6 +61,7 @@ const TEMP_DIRS = [
   "merkle-test-data",
   "spatial-test-data",
   "external-sort-test-data",
+  "tde-test-data",
 ];
 
 async function runAll() {
