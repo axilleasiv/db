@@ -605,6 +605,45 @@ export function vecSumSelectedF64(
 
 ---
 
+Το **Change Data Capture (CDC)** και τα **Incremental Materialized Views (IVM)** (όπως στα **Debezium, Kafka Connect, Materialize και Feldera/DBSP**) επιτρέπουν στη βάση να ενημερώνει παράγωγους πίνακες, caches και αναλυτικά `GROUP BY` / `JOIN` σε **$O(1)$ ανά αλλαγή**, χωρίς να ξανασαρώνει ολόκληρο τον πίνακα (`REFRESH MATERIALIZED VIEW`).
+
+Ο μηχανισμός στηρίζεται στην άλγεβρα **Z-Sets (Delta Records με βάρη $+1$ / $-1$)**:
+
+1. **WAL-to-CDC Stream:** Κάθε πράξη πάνω σε έναν πίνακα παράγει ένα αμετάβλητο γεγονός με αύξοντα `lsn` (`INSERT`, `UPDATE`, `DELETE`), περιέχοντας το **`before`** και το **`after`** στιγμιότυπο της γραμμής.
+2. **Αποσύνθεση σε Deltas ($\Delta R$):**
+
+- `INSERT(new)` $\rightarrow$ `[ { row: new, weight: +1 } ]`
+- `DELETE(old)` $\rightarrow$ `[ { row: old, weight: -1 } ]`
+- `UPDATE(old, new)` $\rightarrow$ `[ { row: old, weight: -1 }, { row: new, weight: +1 } ]`
+
+3. **Incremental Operators ($O(1)$):**
+
+- **Incremental `GROUP BY`:** Προσθέτει `weight * value` στα `COUNT`/`SUM`/`AVG` και διατηρεί ταξινομημένο πολυσύνολο τιμών ανά ομάδα ώστε ακόμα και η διαγραφή του τρέχοντος `MIN` ή `MAX` να βρίσκει το επόμενο ακρότατο χωρίς full scan.
+- **Incremental Equi-Join ($\Delta(R \bowtie S) = \Delta R \bowtie S \cup R \bowtie \Delta S$):** Όταν αλλάζει είτε μια παραγγελία είτε η πόλη ενός πελάτη, ενημερώνονται μόνο οι επηρεαζόμενες συζεύξεις μέσω hash index.
+
+---
+
+Όταν μια βάση δεδομένων εκτελεί `ORDER BY amount DESC, id ASC` πάνω σε δεκάδες Gigabytes δεδομένων έχοντας αυστηρό όριο μνήμης ανά ερώτημα — όπως η παράμετρος `work_mem` στην **PostgreSQL** ή ο Buffer Manager της **DuckDB** — δεν μπορεί να φορτώσει τον πίνακα στη RAM. Αντ' αυτού χρησιμοποιεί **External K-Way Merge Sort (Spill-to-Disk)** σε δύο φάσεις:
+
+1. **Run Generation (In-Memory Sort & Spill):** Ο εκτελεστής γεμίζει ένα buffer μέχρι το όριο `workMemBytes`. Μόλις γεμίσει, ταξινομεί τις εγγραφές στη μνήμη με τον `Comparator` του ερωτήματος, τις σειριοποιεί σε δυαδική μορφή μήκους-προθέματος (`[byteLen: u32LE][payload]`) και τις γράφει σειριακά στον δίσκο ως ένα **Sorted Run** (`run_0000.bin`, `run_0001.bin`, ...), αδειάζοντας αμέσως τη RAM. _(Αν όλο το dataset χωρέσει εξαρχής στο `workMemBytes`, παρακάμπτει πλήρως τον δίσκο!)_
+2. **Multi-Pass Streaming K-Way Merge:** Για να ενώσει $K$ ταξινομημένα αρχεία χωρίς να ξεπεράσει ξανά το `workMemBytes`, ανοίγει μικρά **Read-Ahead Page Buffers** (π.χ. 4 KB–16 KB ανά αρχείο) και συντηρεί ένα **Binary Min-Heap** μεγέθους $K$ που κρατά μόνο την επόμενη εγγραφή κάθε αρχείου:
+
+- Αν τα αρχεία είναι πάρα πολλά (ώστε $K \times \text{pageSize}$ να υπερβαίνει το memory budget), εκτελεί **Multi-Pass Merge** κατά ομάδες των `maxFanIn` αρχείων, διαγράφοντας αμέσως τα ενδιάμεσα runs.
+- Η τελική φάση υλοποιείται ως `AsyncGenerator`, ώστε ερωτήματα τύπου **`ORDER BY ... LIMIT 20`** να σταματούν ακαριαία μόλις παραχθούν οι 20 κορυφαίες εγγραφές, κλείνοντας αυτόματα τα `FileHandle`s!
+
+---
+
+Στις σύγχρονες μηχανές αναζήτησης (**Elasticsearch / Apache Lucene, Meilisearch, Typesense**), το στιγμιαίο **Autocomplete** και η ανοχή σε ορθογραφικά λάθη (**Fuzzy Search**) δεν υπολογίζουν την απόσταση Levenshtein ξεχωριστά για κάθε λέξη του λεξικού ($O(N \cdot L \cdot M)$), αλλά συνδυάζουν ένα **Prefix Trie** στη γραμμική μνήμη με έναν **Ντετερμινιστικό Ελεγκτή Καταστάσεων Levenshtein (Trie-Guided Levenshtein Automaton)**:
+
+1. **LCRS Sorted-Edge Trie σε UTF-16 (`u16`):** Αποθηκεύοντας τις ακμές ως 16-bit κωδικούς UTF-16 σε δομή _Left-Child / Right-Sibling_ (24 bytes ανά κόμβο στο Wasm Arena, μηδενικό GC), τόσο οι λατινικοί όσο και οι ελληνικοί χαρακτήρες αντιστοιχούν σε **ακριβώς 1 ακμή ανά γράμμα**. Παράλληλα, κάθε κόμβος διατηρεί το μέγιστο βάρος του υποδέντρου του (`maxSubWeight`), επιτρέποντας στο **Top-K Autocomplete** να κλαδεύει ολόκληρα χαμηλόβαθμα κλαδιά σε $O(1)$.
+2. **Damerau-Levenshtein Automaton με Δυναμικό Κλάδεμα (Branch Pruning):** Κατά τη διάσχιση του Trie σε βάθος $d$:
+
+- Το κοινό πρόθεμα χιλιάδων λέξεων (π.χ. `"θεσσαλον..."`) υπολογίζει τη γραμμή Δυναμικού Προγραμματισμού `dp[d]` **μόνο μία φορά**.
+- Υποστηρίζει αντιμετάθεση γειτονικών γραμμάτων (Damerau transposition) — π.χ. `"θσεσαλονικη"` $\rightarrow$ `"Θεσσαλονίκη"` ή `"compaciton"` $\rightarrow$ `"compaction"` με απόσταση **1** αντί για 2.
+- **Μαθηματικό Κλάδεμα & Dynamic Radius Tightening:** Επειδή το ελάχιστο της γραμμής $\min_j \text{dp}[d][j]$ είναι μονοτονικά μη φθίνον σε κάθε βάθος, αν ξεπεράσει το `maxEdits`, **ολόκληρο το υποδέντρο απορρίπτεται ακαριαία**. Επιπλέον, μόλις γεμίσει το Top-K Min-Heap με αποτελέσματα απόστασης π.χ. `1`, η μέγιστη ακτίνα αναζήτησης συρρικνώνεται δυναμικά από `2` σε `1` εν ώρα εκτέλεσης!
+
+---
+
 ---
 
 =============================================
@@ -673,17 +712,17 @@ export function vecSumSelectedF64(
 - **Τι λύνει:** Όταν έχεις ένα SQL ερώτημα με πολλά φίλτρα (`WHERE city = 'Αθήνα' AND active = true AND tier = 'PRO'`), αντί να σαρώνεις γραμμές, η βάση κρατάει ένα συμπιεσμένο **Bitmap Index** ανά τιμή και κάνει απλά **`AND` / `OR` bitwise operations** στο Wasm.
 - **Γιατί είναι ξεχωριστό:** Τα **Roaring Bitmaps** χωρίζουν τα 32-bit IDs σε blocks των 65.536 και διαλέγουν δυναμικά ανάμεσα σε sorted array (για αραιά δεδομένα) ή bitset (για πυκνά). Είναι το μυστικό πίσω από την ταχύτητα των **Apache Lucene, ClickHouse, Druid και Pinot**.
 
-### 2. Change Data Capture (CDC) & Incremental Materialized Views
+### 2. Change Data Capture (CDC) & Incremental Materialized Views(DONE)
 
 - **Τι λύνει:** Πώς ενημερώνονται σε πραγματικό χρόνο εξωτερικά συστήματα (search indexes, analytics, caches) ή ένα **Materialized View** (π.χ. _συνολικές πωλήσεις ανά πόλη_) χωρίς να ξανατρέχει το `GROUP BY` από την αρχή;
 - **Πώς δουλεύει:** Ένας **CDC Streamer** διαβάζει ζωντανά το **WAL** που ήδη έχεις, εκπέμπει events (`INSERT` / `UPDATE` / `DELETE`) και το Materialized View εφαρμόζει μόνο το delta (`+newAmount - oldAmount`) σε $O(1)$. _(Η λογική πίσω από Debezium, Kafka Connect, Materialize)._
 
-### 3. External Merge Sort (Spill-to-Disk)
+### 3. External Merge Sort (Spill-to-Disk)(DONE)
 
 - **Τι λύνει:** Πώς εκτελεί μια βάση `ORDER BY amount DESC` πάνω σε 10 GB δεδομένων όταν έχει διαθέσιμα μόνο 64 MB RAM;
 - **Πώς δουλεύει:** Διαβάζει κομμάτια που χωράνε στη RAM, τα ταξινομεί, τα γράφει σε προσωρινά αρχεία στον δίσκο (**Sorted Runs**) και στο τέλος κάνει **K-Way Merge** με ένα Min-Heap, διαβάζοντας streaming από όλα τα αρχεία ταυτόχρονα. _(Κλασικός μηχανισμός σε PostgreSQL, MySQL, DuckDB)._
 
-### 4. Fuzzy Search (Levenshtein Automaton) & Prefix Trie στο Wasm
+### 4. Fuzzy Search (Levenshtein Automaton) & Prefix Trie στο Wasm(DONE)
 
 - **Τι λύνει:** Αναζήτηση με **ορθογραφικά λάθη** (π.χ. γράφεις `"compakton"` και βρίσκει `"compaction"`) και στιγμιαίο **Autocomplete** πάνω στο Inverted Index σου.
 - **Πώς δουλεύει:** Το **Trie** βρίσκει όλα τα prefix matches σε $O(L)$ (μήκος λέξης) και ο υπολογισμός **Levenshtein / Damerau-Levenshtein distance** στο Wasm φιλτράρει το λεξιλόγιο σε χιλιοστά του δευτερολέπτου, αναβαθμίζοντας το Hybrid Search σου σε επίπεδο **Meilisearch / Elasticsearch**.

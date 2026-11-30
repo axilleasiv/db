@@ -154,3 +154,19 @@ export {
   roaringOr,
   roaringAndNot,
 } from "./roaring";
+
+export {
+  fuzzyInitArena,
+  fuzzyResetTrie,
+  fuzzyGetWordScratchPtr,
+  fuzzyGetWordBScratchPtr,
+  fuzzyGetOutIdsPtr,
+  fuzzyGetOutDistsPtr,
+  fuzzyGetOutWeightsPtr,
+  fuzzyGetStatsPtr,
+  fuzzyActiveTrieBytes,
+  trieInsert,
+  trieAutocomplete,
+  trieFuzzySearch,
+  fuzzyEditDistanceU16,
+} from "./fuzzy";

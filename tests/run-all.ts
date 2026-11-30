@@ -34,6 +34,9 @@ const TESTS = [
   "tests/test-spatial.ts",
   "tests/test-graph.ts",
   "tests/test-roaring.ts",
+  "tests/test-cdc-mv.ts",
+  "tests/test-external-sort.ts",
+  "tests/test-fuzzy.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
@@ -51,6 +54,7 @@ const TEMP_DIRS = [
   "recovery-test-data",
   "merkle-test-data",
   "spatial-test-data",
+  "external-sort-test-data",
 ];
 
 async function runAll() {
