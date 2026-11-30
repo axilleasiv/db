@@ -97,3 +97,20 @@ export {
   gorillaInitBuckets,
   gorillaAccumulateBuckets,
 } from "./gorilla";
+
+export {
+  sketchInitArena,
+  sketchResetArena,
+  sketchAllocAligned,
+  hllAddU32,
+  hllAddBytes,
+  hllAddBatchU32,
+  hllMergeSimd,
+  hllEstimate,
+  cmsAddU32,
+  cmsAddBytes,
+  cmsAddBatchU32,
+  cmsEstimateU32,
+  cmsEstimateBytes,
+  cmsMergeSimd,
+} from "./sketches";
