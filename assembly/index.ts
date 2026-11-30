@@ -125,3 +125,14 @@ export {
   geoHaversineMeters,
   geoFilterRadiusBatch,
 } from "./geohash";
+
+export {
+  graphInitArena,
+  graphResetArena,
+  graphAllocAligned,
+  graphBuildCsr,
+  graphBfsShortestPath,
+  graphReconstructPath,
+  graphKHopCount,
+  graphPageRank,
+} from "./graph";

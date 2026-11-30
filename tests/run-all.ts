@@ -32,6 +32,7 @@ const TESTS = [
   "tests/test-2pl-deadlock.ts",
   "tests/test-sketches.ts",
   "tests/test-spatial.ts",
+  "test-graph.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος

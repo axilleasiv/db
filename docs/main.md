@@ -576,6 +576,21 @@ export function vecSumSelectedF64(
 
 ---
 
+Στις σχεσιακές βάσεις, η εύρεση μονοπατιών πολλών επιπέδων (π.χ. _«φίλοι φίλων σε βάθος 4»_ ή ανίχνευση κυκλωμάτων απάτης) απαιτεί διαδοχικά self-`JOIN` που εκρήγνυνται σε μνήμη. Παράλληλα, στη JavaScript μια λίστα γειτνίασης (`number[][]`) δημιουργεί εκατοντάδες χιλιάδες διάσπαρτα αντικείμενα στον σωρό της V8, προκαλώντας συνεχή **CPU cache misses**.
+
+Οι σύγχρονες Graph Engines (**Neo4j Graph Data Science, DuckPGQ, Kùzu**) αποθηκεύουν τον γράφο στη μορφή **Compressed Sparse Row (CSR)** πάνω σε **δύο επίπεδους πίνακες** στη γραμμική μνήμη:
+
+1. **`rowOffsets` (μέγεθος $V + 1$):** Για κάθε κορυφή `u`, οι εξερχόμενες ακμές της βρίσκονται στις θέσεις `rowOffsets[u]` έως `rowOffsets[u + 1] - 1`.
+2. **`colIndices` (μέγεθος $E$):** Όλοι οι γείτονες όλων των κορυφών αποθηκευμένοι **σειριακά στη μνήμη** (μηδέν pointers, μέγιστη αξιοποίηση της L1/L2 cache της CPU).
+
+Πάνω στο CSR υλοποιούμε στο Wasm:
+
+- **Κατασκευή CSR σε $O(V + E)$ (`graphBuildCsr`):** Counting-sort ομαδοποίηση ακμών κατευθείαν στη μνήμη του Wasm.
+- **Shortest Path & K-Hop BFS:** Εύρεση συντομότερου μονοπατιού (με πλήρη ανακατασκευή διαδρομής) και γειτονιάς ακτίνας $K$ βημάτων χωρίς καμία δέσμευση μνήμης ανά ερώτημα.
+- **SIMD PageRank (`f64x2`):** Επαναληπτικός αλγόριθμος PageRank με πλήρη χειρισμό _dangling nodes_ (κορυφές χωρίς εξερχόμενες ακμές) και **128-bit SIMD (`f64x2`)** ενημέρωση βαθμολογιών και έλεγχο σύγκλισης L1.
+
+---
+
 ---
 
 =============================================
@@ -630,7 +645,7 @@ export function vecSumSelectedF64(
 - **Τι λύνει:** Γεωχωρικά ερωτήματα τύπου _«βρες όλα τα καταστήματα σε ακτίνα 2 km»_ ή _«μέσα σε αυτό το bounding box»_, όπου τα κλασικά B+ Trees αποτυγχάνουν (επειδή έχουν μόνο 1 διάσταση).
 - **Πώς δουλεύει:** Το **Geohash** (bit-interleaving στο Wasm) μετατρέπει `(lat, lon)` σε ένα 1D string/integer που μπαίνει απευθείας στο υπάρχον `WasmBPlusTree` σου για range scans, ενώ το **R-Tree** οργανώνει 2D ορθογώνια (Bounding Boxes). _(Χρησιμοποιείται σε PostGIS, MongoDB, Redis Geo)._
 
-### 4. Graph Engine (CSR Format + Shortest Path / PageRank στο Wasm)
+### 4. Graph Engine (CSR Format + Shortest Path / PageRank στο Wasm)(DONE)
 
 - **Τι λύνει:** Σχέσεις πολλών επιπέδων (_«φίλοι φίλων»_, fraud detection, dependency resolution) όπου τα πολλαπλά SQL `JOIN` γίνονται αργά.
 - **Πώς δουλεύει:** Αποθήκευση του γράφου σε **Compressed Sparse Row (CSR)** μορφή (δύο επίπεδοι `Int32Array` στη linear memory του Wasm) και εκτέλεση **BFS / Dijkstra / PageRank** χωρίς GC.
