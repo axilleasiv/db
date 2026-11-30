@@ -44,6 +44,8 @@ const TESTS = [
   "tests/test-s3fifo.ts",
   "tests/test-filters.ts",
   "tests/test-ssi.ts",
+  "tests/test-cbo.ts",
+  "tests/test-consistent-hashing.ts",
 ];
 
 // Προσωρινοί φάκελοι δεδομένων που καθαρίζονται στο τέλος
